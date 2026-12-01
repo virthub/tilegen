@@ -50,6 +50,9 @@ def _task_seq(task) -> int:
     return int(q.shape[2].value)
 
 
+# ---- landscapes: reward(src, task) ----------------------------------------
+
+
 def _valley(src, task):
     del task
     pw = me._policy_values(src)["plateau_window"]

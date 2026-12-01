@@ -410,9 +410,10 @@ class TestLongVision:
         zero.write_text(original, encoding="utf-8")
         monkeypatch.setattr(me, "ZERO_PATH", zero)
         # Short-horizon scoring gives 1.0 (below the bar); the doubled
-        # incubation horizon scores 2.0 (pays off with more generations).
+        # incubation horizon (policy 5 x 2 = 10 generations) scores 2.0.
         def _fake_score(src, task, kb_root, seeds, inner_budget):
-            value = 2.0 if int(inner_budget.get("generations", 2)) >= 4 else 1.0
+            value = (2.0 if int(inner_budget.get("generations", 2)) >= 10
+                     else 1.0)
             return {"seed_scores": [value] * len(seeds),
                     "median_speedup": value}
 
@@ -1617,6 +1618,25 @@ class TestKnobApplication:
         pending = _json.loads((meta / "knob_proposals.json").read_text(
             encoding="utf-8"))
         assert not pending[0].get("applied_at")
+
+
+class TestScoringBudget:
+    def test_honor_policy_scales_effort(self):
+        import tilegen.evolve.meta_evolver as me
+
+        src = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        cheap = me._scoring_budget(src, {"generations": 1,
+                                         "candidates_per_generation": 2},
+                                   False)
+        assert cheap == {"generations": 1, "candidates_per_generation": 2}
+        honored = me._scoring_budget(src, {"generations": 1,
+                                           "candidates_per_generation": 2,
+                                           "other": 3}, True)
+        assert honored["generations"] == 5  # the policy default
+        assert honored["candidates_per_generation"] == 8
+        assert honored["other"] == 3
+        scaled = me._scoring_budget(src, {"generations": 1}, True, 2.0)
+        assert scaled["generations"] == 10
 
 
 class TestMetaEvolver:

@@ -331,6 +331,32 @@ def _policy_budget(inner_budget: dict) -> dict:
             if k not in ("generations", "candidates_per_generation")}
 
 
+def _scoring_budget(source: str, inner_budget: dict, honor_policy: bool,
+                    effort_scale: float = 1.0) -> dict:
+    """The inner budget for one scoring call.
+
+    honor_policy=True lets the evolved POLICY govern the inner search
+    effort (scaled by effort_scale — incubation uses 2x for its doubled
+    horizon); False keeps the caller's budget (cheap screens/bootstrap).
+    """
+    if not honor_policy:
+        return dict(inner_budget)
+    try:
+        policy_vals = _policy_values(source)
+    except (ValueError, SyntaxError):
+        # Sources without a module-level POLICY block (test fakes):
+        # the caller's budget wins.
+        return dict(inner_budget)
+    out = _policy_budget(inner_budget)
+    out["generations"] = max(
+        1, int(round(policy_vals["default_generations"] * effort_scale)))
+    out["candidates_per_generation"] = max(
+        1, int(round(
+            policy_vals["default_candidates_per_generation"]
+            * effort_scale)))
+    return out
+
+
 def _score_source(
     source: str,
     task,
@@ -373,8 +399,7 @@ def _score_source(
             try:
                 engine = engine_cls(seed=seed)
                 cand = engine.run_campaign(
-                    kernel, target, collector, kb, None,
-                    _policy_budget(inner_budget)
+                    kernel, target, collector, kb, None, dict(inner_budget)
                 )
                 res = evaluator.evaluate([cand], target, None)
                 speedup = float(res[0].speedup_vs_ref or 1.0) if res else 1.0
@@ -496,7 +521,7 @@ def _confirm_promotion(
     base = max(seeds) if seeds else 0
     confirm_seeds = [base + i + 1 for i in range(runs)]
     fit = _score_source(src, task, kb_root / "meta_work", confirm_seeds,
-                        _policy_budget(inner_budget))
+                        _scoring_budget(src, inner_budget, True, 1.0))
     if fit is None:
         return False
 
@@ -1466,8 +1491,9 @@ class MetaEvolverEngine(SynthesisEngine):
                             break
             survivors: list[tuple[str, list[str], dict, str]] = []
             for src, notes, fit, origin in kept:
-                fit_full = _score_source(src, tasks, kb_root / "meta_work",
-                                         seeds, inner_budget)
+                fit_full = _score_source(
+                    src, tasks, kb_root / "meta_work", seeds,
+                    _scoring_budget(src, inner_budget, True, 1.0))
                 if surrogate_on and fit_full is not None:
                     surrogate_data.append(
                         (_policy_vector(src), fit_full["median_speedup"]))
@@ -1642,9 +1668,10 @@ class MetaEvolverEngine(SynthesisEngine):
                               champion.get("speedup", 0.0))
                 for entry in list(incubating):
                     entry["age"] += 1
-                    refit = _score_source(entry["src"], tasks,
-                                          kb_root / "meta_work", seeds,
-                                          long_budget)
+                    refit = _score_source(
+                        entry["src"], tasks, kb_root / "meta_work", seeds,
+                        _scoring_budget(entry["src"], long_budget, True,
+                                        2.0))
                     if refit is None:
                         incubating.remove(entry)
                         history.append({"gen": gen, "stage": "incubation_failed",
