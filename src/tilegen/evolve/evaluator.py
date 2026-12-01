@@ -150,16 +150,18 @@ class TritonAttentionEvaluator(KernelEvaluator):
 
         iters = iters if iters is not None else self.iters
         fn = self._forward_fn(variant)
+        sync = (lambda: torch.cuda.synchronize()) if self.q.is_cuda \
+            else (lambda: None)
         for _ in range(warmup):
             fn(self.q, self.k, self.v, is_causal=self.is_causal,
                sm_scale=self.sm_scale, **params)
-        torch.cuda.synchronize()
+        sync()
         runs: list[float] = []
         for _ in range(iters):
             t0 = time.perf_counter()
             fn(self.q, self.k, self.v, is_causal=self.is_causal,
                sm_scale=self.sm_scale, **params)
-            torch.cuda.synchronize()
+            sync()
             runs.append((time.perf_counter() - t0) * 1e6)
         return runs
 
@@ -272,7 +274,8 @@ class GeneratedKernelEvaluator(KernelEvaluator):
         self.iters = iters
         self.allow_code_override = allow_code_override
         self.ref_out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
-        torch.cuda.synchronize()
+        if q.is_cuda:
+            torch.cuda.synchronize()
         self._compiled: dict[str, object] = {}
         self._ref_time_us: Optional[float] = None
 
@@ -393,11 +396,13 @@ class GeneratedKernelEvaluator(KernelEvaluator):
         if self._ref_time_us is None:
             for _ in range(5):
                 F.scaled_dot_product_attention(self.q, self.k, self.v, is_causal=self.is_causal)
-            torch.cuda.synchronize()
+            if self.q.is_cuda:
+                torch.cuda.synchronize()
             t0 = time.perf_counter()
             for _ in range(self.iters):
                 F.scaled_dot_product_attention(self.q, self.k, self.v, is_causal=self.is_causal)
-            torch.cuda.synchronize()
+            if self.q.is_cuda:
+                torch.cuda.synchronize()
             self._ref_time_us = (time.perf_counter() - t0) / self.iters * 1e6
         return {"sealed_ref_id": sealed_ref_id, "device_time_us": self._ref_time_us}
 

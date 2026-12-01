@@ -1,0 +1,28 @@
+# A/B control: the zero meta-campaign WITHOUT the long-vision budget
+# (same outer shape as zero_meta.yaml for a fair comparison).
+strategy: zero
+target: sm_90a
+budget:
+  meta_generations: 2
+  meta_candidates: 3
+  meta_seeds: 2
+  meta_confirm_runs: 3
+  inner_budget:
+    generations: 1
+    candidates_per_generation: 2
+attention:
+  batch: 1
+  num_heads: 8
+  num_kv_heads: 8
+  head_dim: 64
+  kv_head_dim: 64
+  seq_len: 512
+  dtype: bf16
+  causal: true
+curriculum:
+  operator_class: attention
+  thresholds:
+    N_stall: 2
+    N_gate: 2
+knowledge_store:
+  dir: conf/kb

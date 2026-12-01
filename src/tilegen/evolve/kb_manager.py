@@ -42,12 +42,15 @@ class FileKnowledgeStore:
                 continue
             if not isinstance(data, dict): # skip arrays (rejections/metrics)
                 continue
-            if data.get("target") == target.name or data.get("target") == target.sm:
-                score = 0
-                config = data.get("config") or {}
-                if symptom_fields and isinstance(config, dict):
-                    score = len(symptom_fields.intersection(config.keys()))
-                pairs.append((score, data))
+            if target is not None and (
+                    data.get("target") != target.name
+                    and data.get("target") != target.sm):
+                continue
+            score = 0
+            config = data.get("config") or {}
+            if symptom_fields and isinstance(config, dict):
+                score = len(symptom_fields.intersection(config.keys()))
+            pairs.append((score, data))
         if symptom_fields:
             pairs.sort(key=lambda pair: -pair[0]) # stable: higher score first
         return [data for _, data in pairs]

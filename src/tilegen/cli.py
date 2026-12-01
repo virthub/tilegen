@@ -147,6 +147,16 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     spec = _build_attention_config(cfg)
     strategy = args.strategy or cfg.get("strategy", "forgekernel")
     budget = dict(cfg.get("budget") or {})
+    # Global meta-evolver defaults (conf/tilegen.yaml `evolve` block) apply
+    # underneath the campaign conf, which wins on key conflicts.
+    from tilegen.config import load_config
+
+    try:
+        global_defaults = load_config().evolve
+        if isinstance(global_defaults, dict) and global_defaults:
+            budget = {**global_defaults, **budget}
+    except Exception:
+        pass
 # Bridge the conf's curriculum section into the campaign budget, with a
     # legacy-key mapping (plateau_window_generations -> thresholds.N_stall).
     curriculum_cfg = dict(cfg.get("curriculum") or {})
@@ -194,6 +204,27 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         args.kb
         or (cfg.get("knowledge_store") or {}).get("dir")
         or "conf/kb")
+
+    # Multi-task suite: extra confs become additional scoring tasks for the
+    # meta-evolver's wide vision (each with its own evaluator).
+    tasks = [(initial_kernel, target, evaluator)]
+    for conf_path in budget.get("task_confs") or []:
+        cfg2 = _load_yaml(Path(conf_path))
+        t2 = _resolve_target(cfg2, args)
+        s2 = _build_attention_config(cfg2)
+        k2 = build_attention_vtm(s2, t2,
+                                 variant=cfg2.get("variant", "fa2_prefill"))
+        q2 = torch.randn(s2.batch, s2.num_heads, s2.seq_len, s2.head_dim,
+                         device="cuda", dtype=torch.bfloat16)
+        kk2 = torch.randn_like(q2)
+        v2 = torch.randn_like(q2)
+        ev2 = TritonAttentionEvaluator(
+            q2, kk2, v2, is_causal=True, sm_scale=s2.scale,
+            reference_params=knobs_to_params(k2.topology.knobs),
+            profiler=profiler,
+        )
+        tasks.append((k2, t2, ev2))
+    budget["tasks"] = tasks
     engine = get_engine(strategy)
 
     print(f"[tilegen] evolve: strategy={strategy} target={target.name} budget={budget}")
@@ -288,22 +319,12 @@ def cmd_autotune(args: argparse.Namespace) -> int:
 
 def cmd_bench(args: argparse.Namespace) -> int:
     """Run the Generation-0 FA2 benchmark (requires CUDA)."""
-    try:
-        import torch
-    except ImportError:
-        print("[tilegen] bench requires PyTorch with CUDA", file=sys.stderr)
-        return 1
-    if not torch.cuda.is_available():
-        print(
-            "[tilegen] no GPU visible in this process; run on the GPU node, e.g.\n"
-            "  ssh root@eco4 'cd ~/workspace/tilegen && "
-            "PYTHONPATH=src python -m tilegen.cli bench'",
-            file=sys.stderr,
-        )
+    if not _require_cuda():
         return 1
 
     import time
 
+    import torch
     import torch.nn.functional as F
 
     from tilegen.ops.flash import RECIPE, flash_attention_forward
@@ -316,21 +337,27 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     ref = F.scaled_dot_product_attention(q, k, v, is_causal=args.causal)
     out, _, _ = flash_attention_forward(q, k, v, is_causal=args.causal)
-    torch.cuda.synchronize()
+    if q.is_cuda:
+        torch.cuda.synchronize()
     err = (out - ref).abs().max().item()
 
     for _ in range(5):
         flash_attention_forward(q, k, v, is_causal=args.causal)
-    torch.cuda.synchronize()
+    if q.is_cuda:
+        torch.cuda.synchronize()
     t0 = time.perf_counter()
     for _ in range(args.iters):
         flash_attention_forward(q, k, v, is_causal=args.causal)
-    torch.cuda.synchronize()
+    if q.is_cuda:
+        torch.cuda.synchronize()
     dt = (time.perf_counter() - t0) / args.iters
     factor = 0.5 if args.causal else 1.0
     tf = factor * 4.0 * B * H * N * N * D / dt / 1e12
 
-    print(f"[tilegen] device   : {torch.cuda.get_device_name(0)}")
+    device_name = (
+        torch.cuda.get_device_name(0) if torch.cuda.is_available()
+        else "cpu")
+    print(f"[tilegen] device   : {device_name}")
     print(f"[tilegen] shape    : B={B} H={H} N={N} D={D} causal={args.causal}")
     print(f"[tilegen] recipe   : {RECIPE}")
     print(f"[tilegen] correct  : max_abs_err={err:.2e}")

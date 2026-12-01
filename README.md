@@ -1,5 +1,10 @@
 # TileGen
 
+[![CI](https://github.com/virthub/tilegen/actions/workflows/ci.yml/badge.svg)](https://github.com/virthub/tilegen/actions/workflows/ci.yml)
+
+> Layout-decoupled tile kernel generation, self-evolution, and AOT execution
+> for LLM inference — [github.com/virthub/tilegen](https://github.com/virthub/tilegen)
+
 A lightweight, layout-decoupled tile kernel generation, self-evolution, and execution framework for LLM inference across heterogeneous GPUs and Domain-Specific Accelerators (DSAs).
 
 ## 📖 Overview
@@ -115,6 +120,32 @@ Entry points: `build_attention_vtm` (paged, quantized), `build_dense_attention_v
 self-evolution engine — `GeneratedKernelEvaluator` lowers and times candidates, so
 the evolver consumes the VTM IR end-to-end.
 
-## 📝 License
+**Evolving the evolver.** `./run.sh --evolve --strategy zero --conf
+conf/evolve/zero_meta.yaml` runs the meta-campaign: `MetaEvolverEngine`
+evolves the search policy of `ZeroEngine` itself (POLICY-only mutation,
+static/smoke gates, LCB confirmation, champion baseline).  The conf's
+`budget` section carries the long-vision knobs:
+
+- `incubation` / `incubation_margin` — near-miss variants are re-scored on a
+  doubled inner horizon instead of being discarded.
+- `lineage_credit_threshold` — ancestors that enabled a large later win are
+  retro-credited in the knowledge store.
+- `task_confs` — score the policy across a task suite (each entry is an
+  additional attention conf), not one shape.
+- `novelty_bonus` / `anneal_accept_prob` — exploration levers that keep the
+  loop probing new policy regions and crossing fitness valleys.
+- `surrogate: true` — a kernel-surrogate expected-improvement planner picks
+  the next probes from the scored-variant archive.
+- `value_gamma` — bootstrapped value planning V(p) = r + gamma * max V(next)
+  over the archive (horizon-aware probes; 0.9 in the example conf).
+- `portfolio: true` — three behavior-descriptor policy niches
+  (exploit/explore/robust) with cross-niche parent selection.
+- `replay_ledger` / `env_shift_threshold` — cross-campaign memory: prior
+  campaigns' scored policies warm-start the planner, and a moved champion
+  bar reopens exploration.
+- `llm_reflect: true` — after-action LLM reflection writes strategy lessons
+  and parks gated policy / budget-knob / portfolio proposals for review.
+
+## 📄 License
 
 This project is licensed under the [MIT License](LICENSE).

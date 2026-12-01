@@ -119,6 +119,21 @@ class TestVerifyBranch:
         assert cli.main(["verify", "--conf", _CONF]) == 1
 
 
+def _cpu_tensors(monkeypatch):
+    """Let the CLI's CUDA tensor creation run on CPU-only machines."""
+    import torch
+
+    _orig_randn = torch.randn
+
+    def _randn(*shape, device=None, dtype=None):
+        del device
+        return _orig_randn(*shape, dtype=dtype)
+
+    monkeypatch.setattr(torch, "randn", _randn)
+    monkeypatch.setattr(torch, "randn_like",
+                        lambda t, **kw: _orig_randn(*t.shape, dtype=t.dtype))
+
+
 class TestAutotuneBranch:
     def test_no_cuda_path(self, monkeypatch, capsys):
         monkeypatch.setattr(cli, "_require_cuda", lambda: False)
@@ -130,6 +145,7 @@ class TestAutotuneBranch:
         import torch
 
         import tilegen.autotune as autotune_mod
+        _cpu_tensors(monkeypatch)
         import tilegen.ops.flash as flash_mod
 
         monkeypatch.setattr(cli, "_require_cuda", lambda: True)
@@ -165,6 +181,8 @@ class TestBenchBranch:
         import torch
 
         import tilegen.ops.flash as flash_mod
+        _cpu_tensors(monkeypatch)
+        monkeypatch.setattr(cli, "_require_cuda", lambda: True)
 
         monkeypatch.setattr(
             flash_mod, "flash_attention_forward",
@@ -176,10 +194,67 @@ class TestBenchBranch:
         assert "TFLOPS" in captured
 
 
+class TestMultiTaskCLI:
+    def test_evolve_builds_task_suite_from_task_confs(self, tmp_path, monkeypatch):
+        import torch
+
+        import tilegen.cli as cli
+        import tilegen.evolve.strategies as strategies_mod
+
+        extra = tmp_path / "task_2048.yaml"
+        extra.write_text(
+            "target: sm_90a\nattention:\n  batch: 1\n  num_heads: 8\n"
+            "  head_dim: 64\n  seq_len: 2048\n  dtype: bf16\n",
+            encoding="utf-8")
+        conf = tmp_path / "main.yaml"
+        conf.write_text(
+            "strategy: zero\ntarget: sm_90a\n"
+            "budget:\n  meta_generations: 1\n  meta_candidates: 1\n"
+            "  meta_seeds: 1\n  inner_budget:\n"
+            "    generations: 1\n    candidates_per_generation: 2\n"
+            "  task_confs: [\"" + str(extra) + "\"]\n"
+            "attention:\n  batch: 1\n  num_heads: 8\n  head_dim: 64\n"
+            "  seq_len: 512\n  dtype: bf16\n",
+            encoding="utf-8")
+        _cpu_tensors(monkeypatch)
+        monkeypatch.setattr(cli, "_require_cuda", lambda: True)
+        import tilegen.evolve.evaluator as evaluator_mod
+
+        class _FakeEv:
+            def profile_reference(self, sealed_ref_id, target):
+                return {"device_time_us": 100.0}
+
+            def evaluate(self, candidates, target, sealed_ref_id=None):
+                return [evaluator_mod.EvalResult(
+                    c.candidate_id, True, True, device_time_us=100.0,
+                    speedup_vs_ref=1.0) for c in candidates]
+
+        monkeypatch.setattr(evaluator_mod, "TritonAttentionEvaluator",
+                            lambda *a, **k: _FakeEv())
+        captured = {}
+
+        class _FakeEngine:
+            def run_campaign(self, kernel, target, evaluator, kb,
+                             sealed_ref_id=None, budget=None):
+                captured["budget"] = budget
+                from tilegen.evolve.interface import KernelCandidate
+
+                return KernelCandidate("best", [], kernel)
+
+        monkeypatch.setattr(strategies_mod, "get_engine",
+                            lambda name: _FakeEngine())
+        rc = cli.main(["evolve", "--conf", str(conf), "--kb",
+                       str(tmp_path / "kb")])
+        assert rc == 0
+        tasks = captured["budget"]["tasks"]
+        assert len(tasks) == 2
+
+
 class TestEvolveBranch:
     def test_evolve_with_mocks(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("TILEGEN_CACHE_DIR", str(tmp_path / "cache"))
         monkeypatch.setattr(cli, "_require_cuda", lambda: True)
+        _cpu_tensors(monkeypatch)
         import tilegen.evolve.evaluator as evaluator_mod
         import tilegen.evolve.strategies as strategies_mod
 

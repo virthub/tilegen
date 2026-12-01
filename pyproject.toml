@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.9.0"]
+requires = ["scikit-build-core>=0.9.0", "cmake>=3.18", "ninja>=1.10"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -31,8 +31,10 @@ triton-tle = ["triton>=3.5.1,<4"]
 evolve = ["numpy>=1.24"]
 dev = ["pytest>=7.0", "numpy>=1.24"]
 
-# [project.urls]
-# Homepage: set when the repository gets a public URL.
+[project.urls]
+Homepage = "https://github.com/virthub/tilegen"
+Repository = "https://github.com/virthub/tilegen"
+Issues = "https://github.com/virthub/tilegen/issues"
 
 [project.entry-points."vllm.general_plugins"]
 tilegen = "tilegen.integrations.vllm.platform_plugin:register"
@@ -45,3 +47,4 @@ build-dir = "build/{wheel_tag}"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+python_files = ["test_*.py", "bench_*.py"]

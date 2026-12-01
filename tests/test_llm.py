@@ -100,3 +100,18 @@ class TestChat:
     def test_repr_hides_key(self, server):
         client = _client(server)
         assert "sk-test" not in repr(client) # the key is omitted entirely
+
+def test_endpoint_accepts_full_path_base():
+    from tilegen.config import ApiConfig
+    from tilegen.llm import LLMClient
+
+    client = LLMClient(ApiConfig(provider="openai",
+                                 base_url="https://api.deepseek.com/chat/completions",
+                                 api_key="k", model="m"))
+    assert client.endpoint == "https://api.deepseek.com/chat/completions"
+
+    client2 = LLMClient(ApiConfig(provider="openai",
+                                  base_url="https://api.deepseek.com/v1",
+                                  api_key="k", model="m"))
+    assert client2.endpoint == "https://api.deepseek.com/v1/chat/completions"
+

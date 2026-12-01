@@ -110,6 +110,7 @@ class Config:
     """The effective global configuration."""
 
     api_config: ApiConfig = field(default_factory=ApiConfig)
+    evolve: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -120,6 +121,7 @@ class Config:
     ) -> "Config":
         path = path or DEFAULT_CONF_PATH
         api_data: dict[str, Any] = {}
+        raw: dict[str, Any] = {}
         if Path(path).exists():
             import yaml # type: ignore
 
@@ -135,7 +137,12 @@ class Config:
             else:
                 raise ValueError(f"config {path}: api_config must be a mapping")
         api = ApiConfig.from_dict(api_data, env=env, overrides=overrides)
-        return cls(api_config=api)
+        evolve_defaults = raw.get("evolve") if isinstance(raw, dict) else None
+        if evolve_defaults is None:
+            evolve_defaults = {}
+        if not isinstance(evolve_defaults, dict):
+            raise ValueError(f"config {path}: evolve must be a mapping")
+        return cls(api_config=api, evolve=dict(evolve_defaults))
 
 
 def load_config(

@@ -22,6 +22,45 @@ def _kernel():
     return build_attention_vtm(spec, get_target("sm_90a"), variant="fa2_prefill")
 
 
+class TestPricingKbAndApply:
+    def test_kb_certified_recipes_are_priced(self, tmp_path):
+        import json
+
+        from tilegen.evolve.kb_manager import FileKnowledgeStore
+        from tilegen.evolve.pricing import price_revision
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        recipe = {"Certification source": "probe-1", "target": "sm_90a",
+                  "mechanism_target": "mbarrier_wait_stall",
+                  "config": {"pipeline_stages": 3}}
+        from tilegen.evolve.interface import EvalResult
+
+        kb.record_certified(recipe, EvalResult("x", True, True,
+                                               device_time_us=1.0,
+                                               speedup_vs_ref=1.0))
+        telemetry = {"mbarrier_wait_stall": 50.0}
+        records = price_revision(telemetry, noise_floor=1.0, kb=kb)
+        sources = {r.source for r in records}
+        assert "kb" in sources
+        kb_records = [r for r in records if r.source == "kb"]
+        assert kb_records and kb_records[0].price > 0
+
+    def test_apply_pingpong_and_cta_group(self):
+        from tilegen.evolve.pricing import (
+            PricingRecord,
+            apply_priced_revision,
+        )
+
+        kernel = _kernel()
+        rec_pingpong = PricingRecord("phase_mode", "PING_PONG", 2.0,
+                                     "profile")
+        out = apply_priced_revision(kernel, [rec_pingpong])
+        assert out.topology.roles.phase_mode.value == "ping_pong"
+        rec_cta = PricingRecord("cta_group", "2", 3.0, "profile")
+        out2 = apply_priced_revision(kernel, [rec_cta])
+        assert out2.topology.grid.cta_group == 2
+
+
 class TestIsolationAudit:
     def test_adapter_rejects_code_override_by_default(self):
         item = {"vtm_ir": _kernel().to_dict(), "code_override": "malicious"}

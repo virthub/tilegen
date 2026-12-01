@@ -1,5 +1,7 @@
 # Zero-evolver meta campaign (./run.sh --evolve --strategy zero):
 # champion baseline -> FD first generation -> halving -> LCB confirmation.
+# Long-vision budget: incubation, lineage credit, multi-task suite,
+# novelty/annealed exploration, kernel-surrogate probe selection.
 strategy: zero
 target: sm_90a
 budget:
@@ -7,9 +9,36 @@ budget:
   meta_candidates: 3
   meta_seeds: 2
   meta_confirm_runs: 3
+  # Long vision (see the meta-evolver notes, section on long vision).
+  incubation: 2
+  incubation_margin: 0.05
+  lineage_credit_threshold: 0.10
+  lineage_discount: 0.5
+  novelty_bonus: 0.1
+  anneal_accept_prob: 0.1
+  anneal_margin: 0.02
+  surrogate: true
+  value_gamma: 0.9
+  portfolio: true
+  replay_ledger: true
+  env_shift_threshold: 0.10
+  # Reflection at campaign end (degrades gracefully with no LLM provider).
+  llm_reflect: true
+  # Wide vision: score on this conf plus the extra task below.
+  task_confs:
+    - conf/evolve/task_2048.yaml
   inner_budget:
     generations: 1
     candidates_per_generation: 2
+attention:
+  batch: 1
+  num_heads: 8
+  num_kv_heads: 8
+  head_dim: 64
+  kv_head_dim: 64
+  seq_len: 512
+  dtype: bf16
+  causal: true
 curriculum:
   operator_class: attention
   thresholds:

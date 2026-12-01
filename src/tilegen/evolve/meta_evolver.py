@@ -323,16 +323,27 @@ def champion_baseline(
     return best
 
 
+def _policy_budget(inner_budget: dict) -> dict:
+    """The inner budget with the effort keys stripped, so the evolved
+    POLICY's default_generations / default_candidates govern the inner
+    search (otherwise those POLICY dims are dead levers)."""
+    return {k: v for k, v in inner_budget.items()
+            if k not in ("generations", "candidates_per_generation")}
+
+
 def _score_source(
     source: str,
-    task: tuple[VTMKernel, TargetSpec, KernelEvaluator],
+    task,
     kb_root: Path,
     seeds: list[int],
     inner_budget: dict,
 ) -> Optional[dict]:
-    """Score a zero.py variant on one task; median speedup across seeds.
+    """Score a zero.py variant on one task or a task suite.
 
-    Returns None if the variant fails any gate.
+    For a suite, each task is scored as usual (median across seeds) and the
+    aggregate ``median_speedup`` is the mean of the per-task medians — wide
+    vision across environments, not just one shape/arch.  Returns None if
+    the variant fails any gate.
     """
     if static_gate(source) or smoke_gate(source):
         return None
@@ -342,32 +353,48 @@ def _score_source(
     except Exception:
         return None
 
-    kernel, target, evaluator = task
-    seed_runs: list[tuple[float, Any]] = []
+    # Normalize: a single task is a (kernel, target, evaluator) tuple; a
+    # suite is a list of such tuples.
+    if isinstance(task, tuple) and len(task) == 3 \
+            and not isinstance(task[0], tuple):
+        tasks = [task]
+    else:
+        tasks = list(task)
+
+    task_medians: list[float] = []
+    best_candidate = None
+    best_median = -1.0
     telemetry_sum: dict[str, float] = {}
-    for seed in seeds:
-        kb = FileKnowledgeStore(kb_root / f"seed{seed}")
-        collector = _CollectingEvaluator(evaluator)
-        try:
-            engine = engine_cls(seed=seed)
-            cand = engine.run_campaign(
-                kernel, target, collector, kb, None, dict(inner_budget)
-            )
-            res = evaluator.evaluate([cand], target, None)
-            speedup = float(res[0].speedup_vs_ref or 1.0) if res else 1.0
-            for t in collector.telemetry:
-                for k, v in t.items():
-                    telemetry_sum[k] = telemetry_sum.get(k, 0.0) + float(v)
-        except Exception:
-            speedup = 0.0
-            cand = None
-        seed_runs.append((speedup, cand))
-    ordered = sorted(seed_runs, key=lambda rc: rc[0])
-    median = ordered[len(ordered) // 2][0]
+    for ti, (kernel, target, evaluator) in enumerate(tasks):
+        seed_runs: list[tuple[float, Any]] = []
+        for seed in seeds:
+            kb = FileKnowledgeStore(kb_root / f"task{ti}_seed{seed}")
+            collector = _CollectingEvaluator(evaluator)
+            try:
+                engine = engine_cls(seed=seed)
+                cand = engine.run_campaign(
+                    kernel, target, collector, kb, None,
+                    _policy_budget(inner_budget)
+                )
+                res = evaluator.evaluate([cand], target, None)
+                speedup = float(res[0].speedup_vs_ref or 1.0) if res else 1.0
+                for t in collector.telemetry:
+                    for k, v in t.items():
+                        telemetry_sum[k] = telemetry_sum.get(k, 0.0) + float(v)
+            except Exception:
+                speedup = 0.0
+                cand = None
+            seed_runs.append((speedup, cand))
+        ordered = sorted(seed_runs, key=lambda rc: rc[0])
+        med = ordered[len(ordered) // 2][0]
+        task_medians.append(med)
+        if med > best_median:
+            best_median = med
+            best_candidate = ordered[-1][1]
     return {
-        "median_speedup": median,
-        "seed_scores": [rc[0] for rc in ordered],
-        "best_candidate": ordered[-1][1],
+        "median_speedup": sum(task_medians) / len(task_medians),
+        "seed_scores": task_medians,
+        "best_candidate": best_candidate,
         "telemetry_agg": telemetry_sum,
         "source_len": len(source),
     }
@@ -407,14 +434,10 @@ def llm_propose_policy(
         return None
     if not reply:
         return None
-    # Find the first brace-delimited dict in the reply (code fences allowed).
-    start = reply.find("{")
-    end = reply.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        proposed = _ast.literal_eval(reply[start:end + 1])
-    except (ValueError, SyntaxError):
+    # Find the first brace-delimited dict in the reply (code fences allowed;
+    # JSON booleans are tolerated).
+    proposed = _parse_jsonish(reply)
+    if proposed is None:
         return None
     if not isinstance(proposed, dict):
         return None
@@ -453,7 +476,7 @@ def _llm_client(budget: dict):
 
 def _confirm_promotion(
     src: str,
-    task: tuple[VTMKernel, TargetSpec, KernelEvaluator],
+    task,
     kb_root: Path,
     inner_budget: dict,
     incumbent_scores: list[float],
@@ -473,7 +496,7 @@ def _confirm_promotion(
     base = max(seeds) if seeds else 0
     confirm_seeds = [base + i + 1 for i in range(runs)]
     fit = _score_source(src, task, kb_root / "meta_work", confirm_seeds,
-                        inner_budget)
+                        _policy_budget(inner_budget))
     if fit is None:
         return False
 
@@ -548,6 +571,192 @@ def _ledger_path(kb_root: Path) -> Path:
     return _meta_dir(kb_root) / "ledger.json"
 
 
+def _notebook_path(kb_root: Path) -> Path:
+    return _meta_dir(kb_root) / "strategy_notebook.json"
+
+
+def _append_notebook(kb_root: Path, entry: dict) -> None:
+    """Append a campaign lesson to the persistent strategy notebook."""
+    path = _notebook_path(kb_root)
+    entries = []
+    if path.exists():
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            entries = []
+    if not isinstance(entries, list):
+        entries = []
+    entries.append(entry)
+    path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+
+def _load_notebook(kb_root: Path, limit: int = 5) -> list[dict]:
+    """The most recent campaign lessons (LLM strategy memory)."""
+    path = _notebook_path(kb_root)
+    if not path.exists():
+        return []
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    return entries[-limit:]
+
+
+def _reload_portfolio(kb_root: Path) -> dict:
+    """Seed the niches from the previous campaign's portfolio.json."""
+    path = _meta_dir(kb_root) / "portfolio.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    niches = {}
+    for name, entry in data.items():
+        sha = entry.get("sha")
+        if not sha:
+            continue
+        archived = _meta_dir(kb_root) / f"zero_{sha}.py"
+        if not archived.exists():
+            continue
+        try:
+            src = archived.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        median = float(entry.get("median_speedup", 0.0))
+        niches[name] = {
+            "src": src, "fit": {"median_speedup": median},
+            "notes": list(entry.get("notes") or []), "sha": sha,
+            "median": median, "novelty": float(entry.get("novelty", 0.0)),
+            "robust": float(entry.get("robust", median)),
+        }
+    return niches
+
+
+def _tabu_path(kb_root: Path) -> Path:
+    return _meta_dir(kb_root) / "tabu.json"
+
+
+def _credited_ancestors(kb_root: Path) -> list[dict]:
+    """Credited ancestor shas with their total credit, best first."""
+    path = _meta_dir(kb_root) / "credits.json"
+    if not path.exists():
+        return []
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    totals: dict[str, float] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sha = entry.get("ancestor_sha")
+        if sha:
+            totals[sha] = totals.get(sha, 0.0) + float(entry.get("credit", 0.0))
+    return sorted(({"sha": k, "credit": v} for k, v in totals.items()),
+                  key=lambda e: -e["credit"])
+
+
+def _tabu_sha(vector: tuple) -> str:
+    import hashlib as _hashlib
+
+    return _hashlib.sha256(repr(vector).encode("utf-8")).hexdigest()[:16]
+
+
+def _load_tabu(kb_root: Path, tabu_campaigns: int) -> set:
+    """Active tabu vector shas; entries expire after tabu_campaigns."""
+    path = _tabu_path(kb_root)
+    active: set = set()
+    if not path.exists() or tabu_campaigns <= 0:
+        return active
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return active
+    if not isinstance(entries, list):
+        return active
+    kept = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        remaining = int(entry.get("remaining", tabu_campaigns)) - 1
+        if remaining > 0:
+            entry["remaining"] = remaining
+            kept.append(entry)
+            active.add(entry.get("sha", ""))
+    path.write_text(json.dumps(kept, indent=2), encoding="utf-8")
+    return active
+
+
+def _record_tabu(kb_root: Path, vector: tuple, tabu_campaigns: int) -> None:
+    """Remember a failed variant for tabu_campaigns campaigns."""
+    if tabu_campaigns <= 0:
+        return
+    sha = _tabu_sha(vector)
+    path = _tabu_path(kb_root)
+    entries = []
+    if path.exists():
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            entries = []
+    if any(e.get("sha") == sha for e in entries):
+        return
+    entries.append({"sha": sha, "remaining": tabu_campaigns,
+                    "recorded_at": time.time()})
+    path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+
+def _snapshot_path(kb_root: Path) -> Path:
+    return _meta_dir(kb_root) / "environment_snapshot.json"
+
+
+def _save_snapshot(kb_root: Path, task_key, champion, best_median) -> None:
+    _snapshot_path(kb_root).write_text(json.dumps({
+        "task_key": task_key,
+        "champion_engine": champion.get("engine"),
+        "champion_speedup": champion.get("speedup"),
+        "best_median_speedup": best_median,
+        "saved_at": time.time(),
+    }, indent=2), encoding="utf-8")
+
+
+def _load_snapshot(kb_root: Path) -> dict:
+    path = _snapshot_path(kb_root)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _ledger_vectors(kb_root: Path) -> list[tuple[tuple, float]]:
+    """Reconstruct (policy vector, median) pairs from prior campaign ledgers
+    (surrogate warm-start across campaigns)."""
+    path = _ledger_path(kb_root)
+    if not path.exists():
+        return []
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    out = []
+    for entry in entries:
+        policy = entry.get("policy")
+        median = (entry.get("fitness") or {}).get("median_speedup")
+        if isinstance(policy, dict) and isinstance(median, (int, float)):
+            out.append((tuple(sorted(policy.items())), float(median)))
+    return out
+
+
 def _promote(
     source: str,
     fitness: dict,
@@ -567,9 +776,16 @@ def _promote(
             entries = []
     else:
         entries = []
+    serializable_fitness = dict(fitness)
+    if serializable_fitness.get("best_candidate") is not None:
+        from tilegen.evolve.adapter import candidate_to_dict
+
+        serializable_fitness["best_candidate"] = candidate_to_dict(
+            serializable_fitness["best_candidate"])
     entries.append({
         "sha": sha,
-        "fitness": fitness,
+        "policy": _policy_values(source),
+        "fitness": serializable_fitness,
         "notes": notes,
         "promoted_at": time.time(),
     })
@@ -582,7 +798,7 @@ def _promote(
             json.dumps({
                 "task_key": task_key,
                 "policy": _policy_values(source),
-                "fitness": fitness,
+                "fitness": serializable_fitness,
             }, indent=2),
             encoding="utf-8",
         )
@@ -591,6 +807,225 @@ def _promote(
     tmp.write_text(source, encoding="utf-8")
     os.replace(tmp, ZERO_PATH)
     return sha
+
+
+_META_KNOBS = {
+    "value_gamma": ("float", 0.0, 0.99),
+    "novelty_bonus": ("float", 0.0, 10.0),
+    "anneal_accept_prob": ("float", 0.0, 1.0),
+    "anneal_margin": ("float", 0.0, 1.0),
+    "incubation": ("int", 1, 10),
+    "incubation_margin": ("float", 0.0, 1.0),
+    "lineage_credit_threshold": ("float", 0.0, 1.0),
+    "lineage_discount": ("float", 0.0, 1.0),
+    "env_shift_threshold": ("float", 0.0, 1.0),
+    "portfolio": ("bool", None, None),
+}
+
+
+def _coerce_meta_knobs(proposed: dict) -> dict:
+    """Validate/clamp a proposed budget-knob dict against the schema."""
+    constructors = {"int": int, "float": float, "bool": bool}
+    clean: dict = {}
+    for key, value in proposed.items():
+        spec = _META_KNOBS.get(key)
+        if spec is None:
+            continue
+        kind, lo, hi = spec
+        try:
+            out = constructors[kind](value)
+        except (TypeError, ValueError):
+            continue
+        if lo is not None:
+            out = max(lo, out)
+        if hi is not None:
+            out = min(hi, out)
+        clean[key] = out
+    return clean
+
+
+def _knob_proposals_path(kb_root: Path) -> Path:
+    return _meta_dir(kb_root) / "knob_proposals.json"
+
+
+def _park_knob_proposals(kb_root: Path, proposals: dict, report: dict) -> None:
+    """Park budget-knob proposals for human review (never auto-applied)."""
+    path = _knob_proposals_path(kb_root)
+    entries = []
+    if path.exists():
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            entries = []
+    if not isinstance(entries, list):
+        entries = []
+    entries.append({
+        "proposals": proposals,
+        "campaign_ts": report.get("campaign_ts"),
+        "task_key": report.get("task_key"),
+        "parked_at": time.time(),
+    })
+    path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+
+def _pending_knob_proposals(kb_root: Path) -> list[dict]:
+    """The review-parked budget-knob proposals (read side)."""
+    path = _knob_proposals_path(kb_root)
+    if not path.exists():
+        return []
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return []
+    return entries if isinstance(entries, list) else []
+
+
+def _apply_knob_proposals(kb_root: Path, budget: dict) -> Optional[dict]:
+    """Fold the newest un-applied parked proposal into the campaign budget.
+
+    The parked file is the human review queue; applying is opt-in
+    (`budget.apply_knob_proposals`).  Returns the applied dict (re-
+    validated and clamped) or None.
+    """
+    path = _knob_proposals_path(kb_root)
+    pending = _pending_knob_proposals(kb_root)
+    newest = None
+    for entry in reversed(pending):
+        if (isinstance(entry, dict) and not entry.get("applied_at")
+                and isinstance(entry.get("proposals"), dict)):
+            newest = entry
+            break
+    if newest is None:
+        return None
+    applied = _coerce_meta_knobs(newest["proposals"])
+    if not applied:
+        return None
+    budget.clear()
+    budget.update(applied)  # caller merges: caller-wins precedence
+    newest["applied_at"] = time.time()
+    path.write_text(json.dumps(pending, indent=2), encoding="utf-8")
+    return applied
+
+
+_NICHE_NAMES = ("exploit", "explore", "robust")
+
+
+def _coerce_portfolio_curation(proposed: dict) -> Optional[dict]:
+    """Validate a portfolio-curation dict (prune / reparent) from the LLM."""
+    if not isinstance(proposed, dict):
+        return None
+    out: dict = {"prune": [], "reparent": {}}
+    prune = proposed.get("prune")
+    if isinstance(prune, list):
+        out["prune"] = [n for n in prune if n in _NICHE_NAMES]
+    reparent = proposed.get("reparent")
+    if isinstance(reparent, dict):
+        out["reparent"] = {
+            child: parent for child, parent in reparent.items()
+            if child in _NICHE_NAMES and parent in _NICHE_NAMES
+            and child != parent
+        }
+    if not out["prune"] and not out["reparent"]:
+        return None
+    return out
+
+
+def _curation_path(kb_root: Path) -> Path:
+    return _meta_dir(kb_root) / "portfolio_curation.json"
+
+
+def _park_curation(kb_root: Path, curation: dict, report: dict) -> None:
+    """Park portfolio-curation decisions for human review (never applied)."""
+    path = _curation_path(kb_root)
+    entries = []
+    if path.exists():
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            entries = []
+    if not isinstance(entries, list):
+        entries = []
+    entries.append({
+        "curation": curation,
+        "campaign_ts": report.get("campaign_ts"),
+        "task_key": report.get("task_key"),
+        "parked_at": time.time(),
+    })
+    path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+
+def _parse_jsonish(text: str):
+    """Parse a brace-delimited JSON-ish dict (tolerates true/false/null)."""
+    import ast as _ast
+    import json as _json
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    region = text[start:end + 1]
+    try:
+        return _ast.literal_eval(region)
+    except (ValueError, SyntaxError):
+        try:
+            return _json.loads(region)
+        except (ValueError, TypeError):
+            return None
+
+
+def _reflect_after_action(
+    kb_root: Path,
+    budget: dict,
+    report: dict,
+) -> Optional[dict]:
+    """Ask the LLM for an after-action lesson (+ optional POLICY refinement).
+
+    Returns {"lesson": str, "policy": dict | None} or None when no client
+    is configured or the reply cannot be parsed strictly.
+    """
+    import ast as _ast
+
+    client = _llm_client(budget)
+    if client is None:
+        return None
+    user = (
+        "After-action report from the last meta-evolution campaign:\n"
+        + json.dumps(report, indent=2, default=str)
+        + "\n\nWrite ONE concise strategy lesson for the next campaign "
+        + "(<= 200 characters) and optionally a refined POLICY dict. "
+        + "Reply as a JSON dict with keys lesson and, optionally, policy."
+    )
+    try:
+        reply = client.complete(user)
+    except Exception:
+        return None
+    if not reply:
+        return None
+    parsed = _parse_jsonish(reply)
+    if not isinstance(parsed, dict) or not isinstance(
+            parsed.get("lesson"), str):
+        return None
+    out: dict = {"lesson": parsed["lesson"][:200], "policy": None,
+                 "meta_knobs": None}
+    if isinstance(parsed.get("meta_knobs"), dict):
+        knobs = _coerce_meta_knobs(parsed["meta_knobs"])
+        if knobs:
+            out["meta_knobs"] = knobs
+    out["portfolio"] = _coerce_portfolio_curation(parsed.get("portfolio"))
+    proposed = parsed.get("policy")
+    if isinstance(proposed, dict):
+        constructors = {"int": int, "float": float, "bool": bool}
+        clean = {}
+        for key, value in proposed.items():
+            if key not in _POLICY_KINDS:
+                continue
+            try:
+                clean[key] = constructors[_POLICY_KINDS[key]](value)
+            except (TypeError, ValueError):
+                continue
+        if clean:
+            out["policy"] = clean
+    return out
 
 
 def _park_review(
@@ -608,6 +1043,115 @@ def _park_review(
             "fitness": fitness, "parked_at": time.time(),
         }, indent=2), encoding="utf-8")
     return sha
+
+
+_NOVELTY_SCALE = {
+    "plateau_window": 10.0,
+    "variant_mutation_prob": 1.0,
+    "warm_start": 1.0,
+    "bias_strength": 1.0,
+    "default_generations": 20.0,
+    "default_candidates_per_generation": 20.0,
+}
+
+
+def _policy_vector(source: str) -> tuple:
+    """Canonical, sort-stable POLICY vector (for novelty/archive use)."""
+    values = _policy_values(source)
+    return tuple(sorted(values.items()))
+
+
+def _novelty(vector: tuple, archive: set,
+            sensitivities: Optional[dict[str, float]] = None,
+            fitness_map: Optional[dict[tuple, float]] = None,
+            incumbent_fitness: Optional[float] = None) -> float:
+    """Min normalized distance to any visited vector (0.0 if empty archive).
+
+    ``sensitivities`` (per-dim fitness slopes, estimated by the FD first
+    generation) weight each dimension: fitness-relevant dims dominate the
+    distance, so cosmetic re-mutations of a same-fitness region stop
+    refreshing its novelty.
+    """
+    if not archive:
+        return 0.0
+    sens = sensitivities or {}
+    smax = max(sens.values(), default=0.0)
+    best = float("inf")
+    for entry in archive:
+        dist = 0.0
+        entry_fitness = (fitness_map or {}).get(entry) \
+            if fitness_map is not None else None
+        for (key, value), (akey, avalue) in zip(vector, entry):
+            if key == akey and key in _NOVELTY_SCALE:
+                scale = _NOVELTY_SCALE[key]
+                # Zero-slope dims contribute almost nothing: their
+                # re-mutations must stop refreshing novelty, so the walk
+                # can escape same-fitness regions along sensitive dims.
+                weight = 0.02
+                if smax > 0.0 and key in sens:
+                    weight += 0.98 * sens[key] / smax
+                try:
+                    d = (float(value) - float(avalue)) / scale
+                except (TypeError, ValueError):
+                    d = 0.0 if value == avalue else 1.0
+                dist += (d * weight) ** 2
+        # Fitness-gap awareness: entries at the INCUMBENT's fitness level
+        # (the current basin) contribute almost nothing, so the basin
+        # cannot keep refreshing its own novelty — moves away from the
+        # incumbent's fitness count fully.
+        if (fitness_map is not None and incumbent_fitness is not None
+                and entry_fitness is not None):
+            gap = abs(entry_fitness - incumbent_fitness)
+            if gap <= 0.05 * max(1.0, abs(incumbent_fitness)):
+                dist *= 0.02
+        best = min(best, dist)
+    return best ** 0.5
+
+
+def _update_portfolio(
+    niches: dict,
+    src: str,
+    fit: dict,
+    notes: list[str],
+    sha: str,
+    novelty: float = 0.0,
+) -> None:
+    """Maintain behavior-descriptor niches (exploit / explore / robust).
+
+    exploit = highest median speedup; explore = highest novelty distance;
+    robust = best worst-case (min across the score vector).  The single
+    incumbent stays the exploit niche; the others are alternative parents.
+    """
+    robust = min(fit.get("seed_scores") or [fit.get("median_speedup", 0.0)])
+    entry = {"src": src, "fit": fit, "notes": notes, "sha": sha,
+             "median": float(fit.get("median_speedup", 0.0)),
+             "novelty": novelty, "robust": robust}
+    for name, key in (("exploit", "median"),
+                      ("explore", "novelty"),
+                      ("robust", "robust")):
+        current = niches.get(name)
+        if current is None or entry[key] > current[key]:
+            niches[name] = entry
+
+
+def _record_lineage_credit(
+    kb_root: Path, ancestor_sha: str, descendant_sha: str, amount: float,
+) -> None:
+    """Retro-credit an ancestor policy that enabled a big later win."""
+    path = _meta_dir(kb_root) / "credits.json"
+    entries = []
+    if path.exists():
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            entries = []
+    entries.append({
+        "ancestor_sha": ancestor_sha,
+        "descendant_sha": descendant_sha,
+        "credit": round(amount, 6),
+        "credited_at": time.time(),
+    })
+    path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
 
 
 def load_best_policy(kb_root: Path, task_key: str) -> Optional[dict[str, Any]]:
@@ -652,8 +1196,18 @@ class MetaEvolverEngine(SynthesisEngine):
             else Path("conf/kb")
         campaign_ts = time.time()
 
+        applied_knobs: Optional[dict] = None
+        if bool(budget.get("apply_knob_proposals", False)):
+            applied_knobs = _apply_knob_proposals(kb_root, budget)
         rng = random.Random(self._seed)
+        surrogate_on = bool(budget.get("surrogate", False))
+        surrogate_data: list[tuple[tuple, float]] = []
         task = (initial_kernel, target, evaluator)
+        tasks = list(budget.get("tasks") or [])
+        tasks = [t for t in tasks
+                 if isinstance(t, tuple) and len(t) == 3]
+        if not tasks:
+            tasks = [task]
         incumbent = ZERO_PATH.read_text(encoding="utf-8") if ZERO_PATH.exists() \
             else _bootstrap_source()
         task_key = _task_key(initial_kernel, target)
@@ -661,12 +1215,50 @@ class MetaEvolverEngine(SynthesisEngine):
             stored = load_best_policy(kb_root, task_key)
             if stored:
                 incumbent = _set_policy(incumbent, stored)
-        best_fit = _score_source(incumbent, task, kb_root / "meta_work", seeds,
-                                 smoke_budget)
+        best_fit = _score_source(incumbent, tasks, kb_root / "meta_work",
+                                 seeds, smoke_budget)
         best_fit = best_fit or {"median_speedup": 0.0, "seed_scores": [],
                                 "best_candidate": None, "telemetry_agg": {},
                                 "source_len": len(incumbent)}
+        if surrogate_on and best_fit is not None:
+            surrogate_data.append(
+                (_policy_vector(incumbent), best_fit["median_speedup"]))
         mutation_bias = policy_bias(best_fit.get("telemetry_agg", {}))
+        incubation = max(1, int(budget.get("incubation", 1)))
+        incubation_margin = float(budget.get("incubation_margin", 0.05))
+        lineage_threshold = float(budget.get("lineage_credit_threshold", 0.10))
+        lineage_discount = float(budget.get("lineage_discount", 1.0))
+        value_gamma = float(budget.get("value_gamma", 0.0))
+        portfolio_on = bool(budget.get("portfolio", False))
+        niches: dict[str, dict] = {}
+        if portfolio_on and budget.get("reload_portfolio", True):
+            niches = _reload_portfolio(kb_root)
+        tabu_campaigns = int(budget.get("tabu_campaigns", 0))
+        active_tabu = _load_tabu(kb_root, tabu_campaigns)
+        credits_revive_on = bool(budget.get("credits_revive", False))
+        revive_cap = max(1, int(budget.get("revive_cap", 1)))
+        revived_count = 0
+        novelty_bonus = float(budget.get("novelty_bonus", 0.0))
+        anneal_accept_prob = float(budget.get("anneal_accept_prob", 0.0))
+        anneal_margin = float(budget.get("anneal_margin", 0.02))
+        archive_path = _meta_dir(kb_root) / "novelty_archive.json"
+        visited: set = set()
+        visited_fitness: dict[tuple, float] = {}
+        if bool(budget.get("replay_ledger", False)):
+            surrogate_data.extend(_ledger_vectors(kb_root))
+        if archive_path.exists():
+            try:
+                visited = {tuple(tuple(pair) for pair in vec)
+                           for vec in json.loads(
+                               archive_path.read_text(encoding="utf-8"))}
+            except (json.JSONDecodeError, OSError, TypeError):
+                visited = set()
+        visited.add(_policy_vector(incumbent))
+        dim_sensitivity: dict[str, float] = {}
+        incubating: list[dict] = []
+        lineage_map: dict[str, Optional[str]] = {}
+        last_promoted_sha: Optional[str] = None
+        best_median_so_far = best_fit["median_speedup"]
         best_sha = hashlib.sha256(incumbent.encode("utf-8")).hexdigest()[:12]
         best_notes = ["bootstrap"]
         history: list[dict] = []
@@ -682,6 +1274,45 @@ class MetaEvolverEngine(SynthesisEngine):
             )
         victory = False
 
+        # Environment-shift detection: if the champion bar or the incumbent's
+        # task-suite median moved materially since the last campaign, the old
+        # archive and bias belong to a different landscape — reopen
+        # exploration.
+        prev_snapshot = _load_snapshot(kb_root)
+        shift_threshold = float(budget.get("env_shift_threshold", 0.10))
+        env_shifted = False
+        if prev_snapshot:
+            prev_engine = prev_snapshot.get("champion_engine")
+            prev_speedup = prev_snapshot.get("champion_speedup")
+            prev_median = prev_snapshot.get("best_median_speedup")
+            cur_engine = champion.get("engine")
+            cur_speedup = champion.get("speedup")
+            cur_median = best_fit.get("median_speedup")
+            engine_moved = prev_engine != cur_engine
+            speedup_moved = (
+                prev_speedup and cur_speedup
+                and abs(cur_speedup - prev_speedup) / prev_speedup
+                > shift_threshold)
+            median_moved = (
+                prev_median and cur_median
+                and abs(cur_median - prev_median) / prev_median
+                > shift_threshold)
+            env_shifted = engine_moved or speedup_moved or median_moved
+        if env_shifted:
+            visited = set()
+            mutation_bias = {}
+            history.append({
+                "gen": 0, "stage": "env_shift",
+                "notes": ["champion bar or task median moved; "
+                          "exploration reopened"],
+                "ok": True,
+            })
+        if applied_knobs:
+            history.append({
+                "gen": 0, "stage": "knobs_applied",
+                "notes": [str(applied_knobs)], "ok": True,
+            })
+
         fd_first_gen = budget.get("meta_strategy", "hybrid") in (
             "finite_difference", "hybrid")
         for gen in range(meta_generations):
@@ -693,7 +1324,40 @@ class MetaEvolverEngine(SynthesisEngine):
             llm_on = budget.get("llm_mutations", False) and (
                 gen == 0 or budget.get("llm_every_generation", False))
             variants: list[tuple[str, list[str], str]] = []
-            if llm_on:
+            if surrogate_on and (gen == 0 or budget.get("surrogate_every_generation", False)):
+                from tilegen.evolve.surrogate import (
+                    KernelSurrogate,
+                    expected_improvement,
+                    propose_by_value,
+                    propose_vectors,
+                )
+
+                sur = KernelSurrogate(scale=_NOVELTY_SCALE)
+                sur.fit(surrogate_data)
+                best_so_far = max((y for _, y in surrogate_data), default=0.0)
+                inc_vec = _policy_vector(incumbent)
+                if value_gamma > 0.0:
+                    # Long-term planning: rank probes by bootstrapped value.
+                    ranked = propose_by_value(
+                        inc_vec, surrogate_data, _NOVELTY_SCALE,
+                        meta_candidates, rng, gamma=value_gamma)
+                else:
+                    candidates_vec = propose_vectors(
+                        inc_vec, _NOVELTY_SCALE, meta_candidates * 2, rng)
+                    ranked = sorted(
+                        candidates_vec,
+                        key=lambda vec: -expected_improvement(
+                            *sur.predict(vec), best_so_far),
+                    )[: meta_candidates]
+                for vec in ranked:
+                    policy = {k: v for k, v in vec}
+                    src = _set_policy(incumbent, policy)
+                    notes = [f"{k}: {_policy_values(incumbent)[k]} -> {v}"
+                             for k, v in vec
+                             if k in _policy_values(incumbent)]
+                    if src != incumbent and notes:
+                        variants.append((src, notes, "surrogate"))
+            if llm_on and not variants:
                 client = _llm_client(budget)
                 if client is not None:
                     context = {
@@ -702,6 +1366,8 @@ class MetaEvolverEngine(SynthesisEngine):
                         "champion_engine": champion.get("engine"),
                         "mutation_bias": mutation_bias,
                         "recent_history": history[-6:],
+                        "strategy_notebook": _load_notebook(
+                            kb_root, int(budget.get("notebook_entries", 5))),
                     }
                     proposed = llm_propose_policy(incumbent, context, client)
                     if proposed is not None:
@@ -719,6 +1385,24 @@ class MetaEvolverEngine(SynthesisEngine):
                              for _ in range(meta_candidates))
                         )
                     ]
+            # Portfolio: draw one parent per non-exploit niche so the search
+            # keeps alternative futures alive (long-term vision).
+            if active_tabu:
+                variants = [(src, notes, origin) for src, notes, origin
+                            in variants if _tabu_sha(_policy_vector(src))
+                            not in active_tabu]
+            if portfolio_on and gen > 0:
+                for name in ("explore", "robust"):
+                    niche = niches.get(name)
+                    if niche is None or niche["src"] == incumbent:
+                        continue
+                    parent = niche["src"]
+                    mutated_src, mutated_notes = mutate_source(parent, rng)
+                    if mutated_src != parent:
+                        variants.append(
+                            (mutated_src,
+                             [f"portfolio parent: {name}"] + mutated_notes,
+                             "portfolio"))
             for src, notes, origin in variants:
                 if static_gate(src):
                     history.append({"gen": gen, "stage": "static_gate", "notes": notes, "ok": False})
@@ -726,13 +1410,16 @@ class MetaEvolverEngine(SynthesisEngine):
                 if smoke_gate(src):
                     history.append({"gen": gen, "stage": "smoke_gate", "notes": notes, "ok": False})
                     continue
-                fit = _score_source(src, task, kb_root / "meta_work", seeds[:1],
-                                    smoke_budget)
+                fit = _score_source(src, tasks, kb_root / "meta_work",
+                                    seeds[:1], smoke_budget)
                 if fit is None:
                     history.append({"gen": gen, "stage": "screen",
                                     "origin": origin, "notes": notes,
                                     "ok": False})
                     continue
+                if surrogate_on:
+                    surrogate_data.append(
+                        (_policy_vector(src), fit["median_speedup"]))
                 screened.append((src, notes, fit, origin))
                 history.append({"gen": gen, "stage": "screen", "tier": "screen",
                                 "origin": origin, "notes": notes, "ok": True})
@@ -740,12 +1427,50 @@ class MetaEvolverEngine(SynthesisEngine):
             if not screened:
                 continue
             # Stage B: keep the top half and confirm at all seeds.
+            if gen == 0 and dim_sensitivity == {}:
+                # FD probes move one POLICY dim at a time; the score spread
+                # between the +/- probes is the dim's fitness sensitivity.
+                per_dim: dict[str, list[float]] = {}
+                for src, notes, fit, origin in screened:
+                    del src, origin
+                    for note in notes:
+                        if ": " in note:
+                            key = note.split(":")[0]
+                            if key in _NOVELTY_SCALE:
+                                per_dim.setdefault(key, []).append(
+                                    fit["median_speedup"])
+                for key, values in per_dim.items():
+                    if len(values) >= 2:
+                        dim_sensitivity[key] = abs(values[-1] - values[0])
             screened.sort(key=lambda t: (-t[2]["median_speedup"], len(t[0])))
             keep = max(1, (len(screened) + 1) // 2)
+            kept: list[tuple[str, list[str], dict, str]] = list(
+                screened[:keep])
+            if (novelty_bonus > 0.0 or anneal_accept_prob > 0.0) \
+                    and len(screened) > keep:
+                # Exploration quota: retain the most-novel screened variants
+                # too, so low-score exploration paths survive the halving.
+                known = visited | {_policy_vector(incumbent)}
+                novelty_rank = sorted(
+                    screened,
+                    key=lambda t: -_novelty(_policy_vector(t[0]), known,
+                                           dim_sensitivity))
+                kept_srcs = {t[0] for t in kept}
+                quota = max(1, keep // 2)
+                for t in novelty_rank:
+                    if t[0] not in kept_srcs:
+                        kept.append(t)
+                        kept_srcs.add(t[0])
+                        quota -= 1
+                        if quota <= 0:
+                            break
             survivors: list[tuple[str, list[str], dict, str]] = []
-            for src, notes, fit, origin in screened[:keep]:
-                fit_full = _score_source(src, task, kb_root / "meta_work",
+            for src, notes, fit, origin in kept:
+                fit_full = _score_source(src, tasks, kb_root / "meta_work",
                                          seeds, inner_budget)
+                if surrogate_on and fit_full is not None:
+                    surrogate_data.append(
+                        (_policy_vector(src), fit_full["median_speedup"]))
                 if fit_full is None:
                     history.append({"gen": gen, "stage": "full", "tier": "full",
                                     "origin": origin, "notes": notes,
@@ -754,6 +1479,11 @@ class MetaEvolverEngine(SynthesisEngine):
                 survivors.append((src, notes, fit_full, origin))
                 history.append({"gen": gen, "stage": "full", "tier": "full",
                                 "origin": origin, "notes": notes, "ok": True})
+            # Collect every qualifying survivor, then promote the single
+            # best one per generation (score > novelty > anneal by effective
+            # value).  One promotion per generation keeps the incumbent
+            # monotone within a generation instead of last-survivor-wins.
+            qualifiers: list[dict] = []
             for src, notes, fit, origin in survivors:
                 penalty = _COMPLEXITY_WEIGHT * max(
                     len(src) - len(incumbent), 0) / 100.0
@@ -761,31 +1491,294 @@ class MetaEvolverEngine(SynthesisEngine):
                 bar = max(best_fit["median_speedup"],
                           champion.get("speedup", 0.0))
                 if origin == "llm" and budget.get("require_review"):
-# LLM proposals require human review — park the
+                    # LLM proposals require human review — park the
                     # best one instead of promoting it.
                     _park_review(src, notes, fit, kb_root, task_key)
                     history.append({"gen": gen, "stage": "review_required",
                                     "notes": notes, "ok": True})
                     continue
+                novelty = 0.0
+                if origin != "llm":
+                    vector = _policy_vector(src)
+                    novelty = _novelty(
+                        vector, visited, dim_sensitivity,
+                        visited_fitness,
+                        best_fit["median_speedup"])
+                    visited.add(vector)
+                    visited_fitness.setdefault(
+                        vector, fit["median_speedup"])
+                    if portfolio_on:
+                        survivor_sha = hashlib.sha256(
+                            src.encode("utf-8")).hexdigest()[:12]
+                        _update_portfolio(niches, src, fit, notes,
+                                          survivor_sha, novelty=novelty)
                 if adjusted > bar:
-                    # Confirm on fresh seeds before finalizing.
-                    if not _confirm_promotion(
-                        src, task, kb_root, inner_budget,
-                        best_fit.get("seed_scores") or [], seeds, budget,
-                    ):
-                        history.append({"gen": gen, "stage": "confirm",
-                                        "notes": notes, "ok": False})
-                        continue
+                    qualifiers.append({"src": src, "notes": notes,
+                                       "fit": fit, "kind": "score",
+                                       "effective": adjusted,
+                                       "novelty": novelty})
+                elif origin != "llm" and bar > 0:
+                    bonus = novelty_bonus * novelty
+                    if novelty_bonus > 0.0 and adjusted + bonus > bar:
+                        qualifiers.append({"src": src, "notes": notes,
+                                           "fit": fit, "kind": "novelty",
+                                           "effective": adjusted + bonus,
+                                           "novelty": novelty})
+                    elif (anneal_accept_prob > 0.0
+                          and adjusted >= bar - anneal_margin
+                          and rng.random() < anneal_accept_prob):
+                        qualifiers.append({"src": src, "notes": notes,
+                                           "fit": fit, "kind": "anneal",
+                                           "effective": adjusted,
+                                           "novelty": 0.0})
+                    elif (bar - adjusted) <= incubation_margin * bar:
+                        incubating.append({
+                            "src": src, "notes": notes, "fit": fit,
+                            "origin": origin, "age": 0,
+                        })
+                        history.append({"gen": gen, "stage": "incubating",
+                                        "notes": notes, "ok": True})
+                    else:
+                        # Negative memory: exhausted variants are tabu'd
+                        # for the next tabu_campaigns campaigns.
+                        _record_tabu(kb_root, vector, tabu_campaigns)
+            if qualifiers:
+                qualifiers.sort(key=lambda q: -q["effective"])
+                best_q = qualifiers[0]
+                # Bounded-regret acceptance: with probability
+                # anneal_accept_prob, accept a step down within the
+                # regret budget so the walk can cross deceptive barriers
+                # (the LCB/gate chain below still guards the promotion).
+                regret_budget = float(
+                    budget.get("anneal_regret_budget", 0.5))
+                if (anneal_accept_prob > 0.0 and regret_budget > 0.0
+                        and rng.random() < anneal_accept_prob):
+                    within = [q for q in qualifiers if
+                              q["effective"]
+                              >= best_q["effective"] - regret_budget]
+                    if len(within) > 1:
+                        best_q = rng.choice(within)
+                src = best_q["src"]
+                notes = best_q["notes"]
+                fit = best_q["fit"]
+                # Confirm on fresh seeds before finalizing.
+                if not _confirm_promotion(
+                    src, tasks, kb_root, inner_budget,
+                    best_fit.get("seed_scores") or [], seeds, budget,
+                ):
+                    history.append({"gen": gen, "stage": "confirm",
+                                    "notes": notes, "ok": False})
+                else:
                     best_fit = fit
-                    best_sha = _promote(src, fit, kb_root, notes, task_key)
+                    new_sha = _promote(src, fit, kb_root, notes, task_key)
+                    if portfolio_on:
+                        _update_portfolio(niches, src, fit, notes, new_sha,
+                                          novelty=best_q["novelty"])
+                    # Lineage: remember who enabled this win, and
+                    # retro-credit ancestors on a large jump.
+                    lineage_map[new_sha] = last_promoted_sha
+                    if (last_promoted_sha is not None
+                            and fit["median_speedup"]
+                            > (1.0 + lineage_threshold) * best_median_so_far):
+                        ancestor = last_promoted_sha
+                        depth = 0
+                        while ancestor:
+                            _record_lineage_credit(
+                                kb_root, ancestor, new_sha,
+                                (fit["median_speedup"] - best_median_so_far)
+                                * (lineage_discount ** depth))
+                            ancestor = lineage_map.get(ancestor)
+                            depth += 1
+                        history.append({"gen": gen, "stage": "lineage_credit",
+                                        "notes": notes, "ok": True})
+                    best_median_so_far = max(
+                        best_median_so_far, fit["median_speedup"])
+                    last_promoted_sha = new_sha
+                    best_sha = new_sha
                     best_notes = notes
                     incumbent = src
                     mutation_bias = policy_bias(fit.get("telemetry_agg", {}))
-                    if champion and adjusted > champion["speedup"]:
+                    if best_q["kind"] == "novelty":
+                        history.append({"gen": gen,
+                                        "stage": "novelty_promoted",
+                                        "notes": notes, "ok": True})
+                    elif best_q["kind"] == "anneal":
+                        history.append({"gen": gen,
+                                        "stage": "annealed_promoted",
+                                        "notes": notes, "ok": True})
+                    if champion and fit["median_speedup"] > champion["speedup"]:
                         victory = True
+            # Credits revival: when a generation truly stagnates (no
+            # qualifiers), re-incubate the most-credited ancestor so a
+            # keystone policy from an earlier win gets another chance.
+            if (credits_revive_on and not qualifiers
+                    and revived_count < revive_cap):
+                for entry in _credited_ancestors(kb_root):
+                    archived = _meta_dir(kb_root) / f"zero_{entry['sha']}.py"
+                    if not archived.exists():
+                        continue
+                    try:
+                        revived_src = archived.read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+                    if revived_src == incumbent:
+                        continue
+                    incubating.append({
+                        "src": revived_src, "notes": ["credits revival"],
+                        "fit": None, "origin": "credits", "age": 0,
+                    })
+                    revived_count += 1
+                    history.append({"gen": gen, "stage": "credits_revived",
+                                    "notes": [entry["sha"]], "ok": True})
+                    break
+            # Long-vision: re-score incubating variants with a doubled inner
+            # horizon; promote if the longer horizon pays off, drop when the
+            # incubation window expires.
+            if incubating:
+                long_budget = dict(inner_budget)
+                long_budget["generations"] = max(
+                    1, int(long_budget.get("generations", 2)) * 2)
+                bar_now = max(best_fit["median_speedup"],
+                              champion.get("speedup", 0.0))
+                for entry in list(incubating):
+                    entry["age"] += 1
+                    refit = _score_source(entry["src"], tasks,
+                                          kb_root / "meta_work", seeds,
+                                          long_budget)
+                    if refit is None:
+                        incubating.remove(entry)
+                        history.append({"gen": gen, "stage": "incubation_failed",
+                                        "notes": entry["notes"], "ok": False})
+                        continue
+                    entry["fit"] = refit
+                    penalty = _COMPLEXITY_WEIGHT * max(
+                        len(entry["src"]) - len(incumbent), 0) / 100.0
+                    if refit["median_speedup"] - penalty > bar_now:
+                        if not _confirm_promotion(
+                            entry["src"], tasks, kb_root, long_budget,
+                            best_fit.get("seed_scores") or [], seeds, budget,
+                        ):
+                            history.append({"gen": gen, "stage": "confirm",
+                                            "notes": entry["notes"],
+                                            "ok": False})
+                            continue
+                        new_sha = _promote(entry["src"], refit, kb_root,
+                                           entry["notes"], task_key)
+                        if portfolio_on:
+                            _update_portfolio(niches, entry["src"], refit,
+                                              entry["notes"], new_sha)
+                        lineage_map[new_sha] = last_promoted_sha
+                        best_fit = refit
+                        best_median_so_far = max(
+                            best_median_so_far, refit["median_speedup"])
+                        last_promoted_sha = new_sha
+                        best_sha = new_sha
+                        best_notes = entry["notes"]
+                        incumbent = entry["src"]
+                        mutation_bias = policy_bias(
+                            refit.get("telemetry_agg", {}))
+                        incubating.remove(entry)
+                        history.append({"gen": gen, "stage": "incubation_promoted",
+                                        "notes": entry["notes"], "ok": True})
+                        if champion and refit["median_speedup"] > champion["speedup"]:
+                            victory = True
+                    elif entry["age"] >= incubation:
+                        incubating.remove(entry)
+                        history.append({"gen": gen, "stage": "incubation_expired",
+                                        "notes": entry["notes"], "ok": False})
+
             if victory:
                 break
 
+        if portfolio_on and niches:
+            try:
+                from tilegen.evolve.adapter import candidate_to_dict
+
+                serializable = {}
+                for name, entry in niches.items():
+                    out = dict(entry)
+                    if out["fit"].get("best_candidate") is not None:
+                        out["fit"] = dict(out["fit"])
+                        out["fit"]["best_candidate"] = candidate_to_dict(
+                            out["fit"]["best_candidate"])
+                    serializable[name] = {
+                        "sha": out["sha"], "notes": out["notes"],
+                        "novelty": out["novelty"], "robust": out["robust"],
+                        "median_speedup": out["fit"]["median_speedup"],
+                    }
+                (_meta_dir(kb_root) / "portfolio.json").write_text(
+                    json.dumps(serializable, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+        try:
+            _save_snapshot(kb_root, task_key, champion,
+                           best_fit["median_speedup"])
+        except OSError:
+            pass
+        notebook_entry = {
+            "campaign_ts": campaign_ts,
+            "task_key": task_key,
+            "champion_engine": champion.get("engine"),
+            "champion_speedup": champion.get("speedup"),
+            "promoted": best_notes[0] != "bootstrap" if best_notes else False,
+            "victory": victory,
+            "best_median_speedup": best_fit["median_speedup"],
+            "notes": best_notes[-3:],
+        }
+        if bool(budget.get("llm_reflect", False)):
+            report = {
+                "campaign_ts": campaign_ts,
+                "task_key": task_key,
+                "champion_engine": champion.get("engine"),
+                "champion_speedup": champion.get("speedup"),
+                "promoted": notebook_entry["promoted"],
+                "victory": victory,
+                "best_median_speedup": best_fit["median_speedup"],
+                "env_shifted": any(
+                    h.get("stage") == "env_shift" for h in history),
+                "lineage_credits": len(lineage_map),
+                "portfolio_niches": {
+                    name: {"median": entry["median"],
+                           "novelty": entry["novelty"]}
+                    for name, entry in niches.items()
+                } if niches else {},
+                "history_stages": [h.get("stage") for h in history][-12:],
+                "recent_notes": best_notes[-3:],
+            }
+            reflection = _reflect_after_action(kb_root, budget, report)
+            if reflection is not None:
+                notebook_entry["lesson"] = reflection["lesson"]
+                notebook_entry["source"] = "llm"
+                if reflection.get("portfolio"):
+                    _park_curation(kb_root, reflection["portfolio"], report)
+                    notebook_entry["portfolio_curation"] = (
+                        reflection["portfolio"])
+                if reflection.get("meta_knobs"):
+                    _park_knob_proposals(
+                        kb_root, reflection["meta_knobs"], report)
+                    notebook_entry["knob_proposals"] = list(
+                        reflection["meta_knobs"])
+                if reflection.get("policy"):
+                    refined_src = _set_policy(
+                        incumbent, reflection["policy"])
+                    if (refined_src != incumbent
+                            and not static_gate(refined_src)
+                            and not smoke_gate(refined_src)):
+                        sha = _park_review(
+                            refined_src, ["after-action reflection"],
+                            {"median_speedup": best_fit["median_speedup"]},
+                            kb_root, task_key)
+                        notebook_entry["reflection_parked_sha"] = sha
+        try:
+            _append_notebook(kb_root, notebook_entry)
+        except OSError:
+            pass
+        try:
+            archive_path.write_text(
+                json.dumps([list(vec) for vec in visited], indent=2),
+                encoding="utf-8")
+        except OSError:
+            pass
         record = {
             "campaign_ts": campaign_ts,
             "task_key": task_key,
@@ -797,7 +1790,8 @@ class MetaEvolverEngine(SynthesisEngine):
             "history": history,
         }
         _meta_dir(kb_root)
-        (_meta_dir(kb_root) / f"campaign_{campaign_ts:.0f}.json").write_text(
+        (_meta_dir(kb_root)
+         / f"campaign_{int(campaign_ts * 1e6):.0f}.json").write_text(
             json.dumps(record, indent=2), encoding="utf-8"
         )
 

@@ -1,0 +1,19 @@
+# Second task for the multi-task suite (longer sequence: a different
+# regime for the same policy).
+target: sm_90a
+attention:
+  batch: 1
+  num_heads: 8
+  num_kv_heads: 8
+  head_dim: 64
+  kv_head_dim: 64
+  seq_len: 2048
+  dtype: bf16
+  causal: true
+curriculum:
+  operator_class: attention
+  thresholds:
+    N_stall: 2
+    N_gate: 2
+knowledge_store:
+  dir: conf/kb

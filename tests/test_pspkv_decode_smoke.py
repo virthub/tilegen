@@ -7,6 +7,8 @@
 
 import pytest
 
+pytest.importorskip("triton", reason="the PSP-KV decode kernel is Triton-only")
+
 
 def test_module_importable():
     mod = pytest.importorskip("tilegen.ops.pspkv_decode")

@@ -34,7 +34,10 @@ class LLMClient:
 
     @property
     def endpoint(self) -> str:
-        return self.config.base_url.rstrip("/") + "/chat/completions"
+        base = self.config.base_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base  # provider env vars sometimes carry the full path
+        return base + "/chat/completions"
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
