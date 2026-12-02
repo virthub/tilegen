@@ -1,6 +1,7 @@
 # The winnable task: seq 4096 causal — the generated kernels beat
 # native SDPA here (FA2 default 64x64/2 stages = 1.45x at 1x8).
 target: sm_90a
+iters: 50
 budget:
   meta_generations: 2
   meta_candidates: 3

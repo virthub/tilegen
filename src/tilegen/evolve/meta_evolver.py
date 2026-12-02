@@ -400,6 +400,12 @@ def _score_source(
                 cand = engine.run_campaign(
                     kernel, target, collector, kb, None, dict(inner_budget)
                 )
+                # Re-baseline the SDPA reference at the CURRENT clock
+                # state: long campaigns throttle the GPU, and a stale
+                # reference deflates the ratio (the Ada drift, section
+                # 41 #7).
+                if hasattr(evaluator, "_ref_time_us"):
+                    evaluator._ref_time_us = None
                 res = evaluator.evaluate([cand], target, None)
                 speedup = float(res[0].speedup_vs_ref or 1.0) if res else 1.0
                 for t in collector.telemetry:
@@ -1246,7 +1252,22 @@ class MetaEvolverEngine(SynthesisEngine):
         incumbent = ZERO_PATH.read_text(encoding="utf-8") if ZERO_PATH.exists() \
             else _bootstrap_source()
         original_zero_src = incumbent
+        # Knowledge-store snapshot for the self-baseline revert: the
+        # ledger / portfolio / policy memory must not keep records of a
+        # policy the engine no longer uses.
+        _ledger_snap = (_ledger_path(kb_root).read_text(encoding="utf-8")
+                        if _ledger_path(kb_root).exists() else None)
+        _portfolio_snap = ((_meta_dir(kb_root) / "portfolio.json")
+                           .read_text(encoding="utf-8")
+                           if (_meta_dir(kb_root) / "portfolio.json").exists()
+                           else None)
         task_key = _task_key(initial_kernel, target)
+        _policy_mem_snap = ((_meta_dir(kb_root)
+                             / f"policy_{task_key}.json")
+                            .read_text(encoding="utf-8")
+                            if (_meta_dir(kb_root)
+                                / f"policy_{task_key}.json").exists()
+                            else None)
         if budget.get("warm_start_policy", True):
             stored = load_best_policy(kb_root, task_key)
             if stored:
@@ -1256,6 +1277,9 @@ class MetaEvolverEngine(SynthesisEngine):
         best_fit = best_fit or {"median_speedup": 0.0, "seed_scores": [],
                                 "best_candidate": None, "telemetry_agg": {},
                                 "source_len": len(incumbent)}
+        # baseline_own is 0.0 only when the bootstrap scoring itself
+        # failed (the original policy was non-functional); in that case
+        # persisting ANY working promotion is correct.
         baseline_own = best_fit["median_speedup"]
         if surrogate_on and best_fit is not None:
             surrogate_data.append(
@@ -1865,6 +1889,18 @@ class MetaEvolverEngine(SynthesisEngine):
             tmp = ZERO_PATH.with_suffix(".py.tmp")
             tmp.write_text(original_zero_src, encoding="utf-8")
             os.replace(tmp, ZERO_PATH)
+            # Restore the knowledge-store snapshots so the ledger /
+            # portfolio / policy memory do not remember reverted policies.
+            for snap_path, snap in (
+                (_ledger_path(kb_root), _ledger_snap),
+                (_meta_dir(kb_root) / "portfolio.json", _portfolio_snap),
+                (_meta_dir(kb_root) / f"policy_{task_key}.json",
+                 _policy_mem_snap),
+            ):
+                if snap is None:
+                    snap_path.unlink(missing_ok=True)
+                else:
+                    snap_path.write_text(snap, encoding="utf-8")
             history.append({"gen": max(0, gen - 1),
                             "stage": "self_baseline_revert",
                             "notes": ["no policy better than the original; "

@@ -147,6 +147,9 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     spec = _build_attention_config(cfg)
     strategy = args.strategy or cfg.get("strategy", "forgekernel")
     budget = dict(cfg.get("budget") or {})
+    if ("beat_builtin_engines" in cfg
+            and "beat_builtin_engines" not in budget):
+        budget["beat_builtin_engines"] = bool(cfg["beat_builtin_engines"])
     # Global meta-evolver defaults (conf/tilegen.yaml `evolve` block) apply
     # underneath the campaign conf, which wins on key conflicts.
     from tilegen.config import load_config

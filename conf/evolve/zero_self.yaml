@@ -1,0 +1,32 @@
+# Self-only mode: evolve the ZeroEngine policy against its OWN baseline
+# only — no built-in champion engines, no champion_speedup override.
+# The promotion bar is the incumbent policy's own search result, so
+# every persisted policy is self-improving by construction.  Chain this
+# conf repeatedly for successive self-improvement.
+target: sm_90a
+iters: 50
+beat_builtin_engines: false
+budget:
+  meta_generations: 3
+  meta_candidates: 4
+  meta_seeds: 3
+  meta_confirm_runs: 3
+  inner_budget:
+    generations: 4
+    candidates_per_generation: 8
+attention:
+  batch: 1
+  num_heads: 8
+  num_kv_heads: 8
+  head_dim: 64
+  kv_head_dim: 64
+  seq_len: 4096
+  dtype: bf16
+  causal: true
+curriculum:
+  operator_class: attention
+  thresholds:
+    N_stall: 2
+    N_gate: 2
+knowledge_store:
+  dir: conf/kb

@@ -41,9 +41,9 @@ def main():
         q, k, v, is_causal=causal))
     print(f"sdpa {sdpa:.2f}us")
     rows = []
-    for bm in (32, 64, 128):
-        for bn in (32, 64, 128, 256):
-            for stages in (1, 2, 3, 4):
+    for bm in (64,):
+        for bn in (32, 64, 128):
+            for stages in (1, 2, 3, 4, 5, 6):
                 try:
                     us = bench(lambda: flash_attention_forward(
                         q, k, v, is_causal=causal, block_m=bm, block_n=bn,

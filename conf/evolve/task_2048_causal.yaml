@@ -2,10 +2,10 @@
 # there (sweep: 1.28x at defaults) where 4096-causal does not (0.83x).
 target: sm_89
 budget:
-  meta_generations: 2
-  meta_candidates: 3
-  meta_seeds: 2
-  meta_confirm_runs: 2
+  meta_generations: 5
+  meta_candidates: 4
+  meta_seeds: 3
+  meta_confirm_runs: 3
   inner_budget:
     generations: 4
     candidates_per_generation: 8

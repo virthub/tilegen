@@ -1846,6 +1846,91 @@ class TestTaskAggregation:
 
 
 class TestSelfBaselineGate:
+    def test_failed_bootstrap_persists_any_working_promotion(
+            self, tmp_path, monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        original = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        zero.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        calls = {"n": 0}
+
+        def _fake(src, task, kb_root, seeds, inner_budget):
+            calls["n"] += 1
+            # The bootstrap (call 1) fails: the original policy is
+            # non-functional; later variants work at 1.5.
+            if calls["n"] == 1:
+                return None
+            return {"seed_scores": [1.5] * len(seeds),
+                    "median_speedup": 1.5}
+
+        monkeypatch.setattr(me, "_score_source", _fake)
+        monkeypatch.setattr(me, "_confirm_promotion",
+                            lambda *a, **k: True)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 2, "meta_candidates": 2,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "champion_speedup": 1.0, "novelty_bonus": 10.0,
+                    "meta_confirm_runs": 0})
+        # A working promotion persists (the 0.0 baseline is by design).
+        assert zero.read_text(encoding="utf-8") != original
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        stages = {h.get("stage") for h in record["history"]}
+        assert "self_baseline_revert" not in stages
+
+    def test_revert_restores_the_knowledge_store(self, tmp_path,
+                                                   monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        meta = tmp_path / "kb" / "meta"
+        meta.mkdir(parents=True)
+        # A pre-existing ledger entry that must survive the revert.
+        pre = [{"sha": "pre", "policy": {"plateau_window": 1},
+                "fitness": {"median_speedup": 0.5}, "notes": ["pre"],
+                "promoted_at": 0.0}]
+        (meta / "ledger.json").write_text(_json.dumps(pre),
+                                          encoding="utf-8")
+        zero = tmp_path / "zero.py"
+        original = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        zero.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        calls = {"n": 0}
+
+        def _fake(src, task, kb_root, seeds, inner_budget):
+            calls["n"] += 1
+            value = 2.0 if calls["n"] <= 8 else 1.5
+            return {"seed_scores": [value] * len(seeds),
+                    "median_speedup": value}
+
+        monkeypatch.setattr(me, "_score_source", _fake)
+        monkeypatch.setattr(me, "_confirm_promotion",
+                            lambda *a, **k: True)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 2, "meta_candidates": 2,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "champion_speedup": 1.0, "novelty_bonus": 10.0,
+                    "meta_confirm_runs": 0})
+        assert zero.read_text(encoding="utf-8") == original
+        ledger = _json.loads((meta / "ledger.json").read_text(
+            encoding="utf-8"))
+        assert ledger == pre  # the promoted entries were rolled back
+
     def test_regressing_policy_reverts(self, tmp_path, monkeypatch):
         import json as _json
 
@@ -1883,6 +1968,36 @@ class TestSelfBaselineGate:
         record = _json.loads(records[0].read_text(encoding="utf-8"))
         stages = {h.get("stage") for h in record["history"]}
         assert "self_baseline_revert" in stages
+
+
+class TestSelfOnlyMode:
+    def test_self_only_record_has_no_champion(self, tmp_path, monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        zero.write_text(_ORIGINAL_ZERO.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        monkeypatch.setattr(
+            me, "_score_source",
+            lambda src, task, kb_root, seeds, inner_budget: {
+                "seed_scores": [1.0] * len(seeds), "median_speedup": 1.0})
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 1, "meta_candidates": 1,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "beat_builtin_engines": False,
+                    "meta_confirm_runs": 0})
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        assert record["champion_engine"] is None
+        assert record["champion_speedup"] is None
 
 
 class TestMetaEvolver:

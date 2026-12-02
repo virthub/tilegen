@@ -65,12 +65,13 @@ def _run_policy(args, policy_path, kb_path, n_seeds=3):
     budget = dict(cfg.get("budget") or {})
     budget.setdefault("inner_budget",
                       {"generations": 4, "candidates_per_generation": 8})
+    budget["beat_builtin_engines"] = False
     me.ZERO_PATH = Path(policy_path)
     ratios = []
     best = None
     t0 = time.perf_counter()
     for i in range(n_seeds):
-        kb = FileKnowledgeStore(kb_path)
+        kb = FileKnowledgeStore(str(Path(kb_path) / f"seed{i}"))
         from tilegen.evolve.zero import ZeroEvolveEngine
 
         best = ZeroEvolveEngine(seed=i).run_campaign(
