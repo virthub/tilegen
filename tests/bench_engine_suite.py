@@ -29,9 +29,6 @@ def _knobs(candidate):
     return candidate.vtm_ir.topology.knobs
 
 
-# ---- surfaces: speedup(knobs) ----------------------------------------------
-
-
 def _valley(k):
     # Global optimum at 256x64 / 2 stages; the initial 128x128/2 kernel
     # sits on the slope and the engines must climb.

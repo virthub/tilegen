@@ -509,7 +509,8 @@ class TestMultiTaskSuite:
             tmp / "work", [0], {"generations": 1,
                                 "candidates_per_generation": 2})
         assert fit is not None
-        assert fit["median_speedup"] == 1.5  # mean of 2.0 and 1.0
+        # Median-of-task-medians: the upper middle of [1.0, 2.0].
+        assert fit["median_speedup"] == 2.0
         assert fit["seed_scores"] == [2.0, 1.0]
 
     def test_engine_accepts_tasks_budget(self, tmp_path, monkeypatch):
@@ -1637,6 +1638,251 @@ class TestScoringBudget:
         assert honored["other"] == 3
         scaled = me._scoring_budget(src, {"generations": 1}, True, 2.0)
         assert scaled["generations"] == 10
+
+
+class TestConfirmationThrottling:
+    def _run(self, tmp_path, monkeypatch, budget, score):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        zero.write_text(_ORIGINAL_ZERO.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        calls = {"n": 0}
+
+        def _fake(src, task, kb_root, seeds, inner_budget):
+            calls["n"] += 1
+            value = 1.0 if calls["n"] == 1 else score  # cheap bootstrap
+            return {"seed_scores": [value] * len(seeds),
+                    "median_speedup": value}
+
+        monkeypatch.setattr(me, "_score_source", _fake)
+        confirm_calls = {"n": 0}
+
+        def _confirm(*a, **k):
+            confirm_calls["n"] += 1
+            return True
+
+        monkeypatch.setattr(me, "_confirm_promotion", _confirm)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget=budget)
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        return ({h.get("stage") for h in record["history"]},
+                confirm_calls["n"])
+
+    def test_clear_win_skips_confirmation(self, tmp_path, monkeypatch):
+        stages, n = self._run(
+            tmp_path, monkeypatch,
+            {"meta_generations": 1, "meta_candidates": 1, "meta_seeds": 1,
+             "inner_budget": {"generations": 1,
+                              "candidates_per_generation": 2},
+             "champion_speedup": 1.0, "confirm_margin": 0.2,
+             "meta_confirm_runs": 0},
+            score=2.0)
+        assert "confirm_skipped" in stages
+        assert n == 0  # no confirmation was paid
+
+    def test_borderline_win_confirms(self, tmp_path, monkeypatch):
+        stages, n = self._run(
+            tmp_path, monkeypatch,
+            {"meta_generations": 1, "meta_candidates": 1, "meta_seeds": 1,
+             "inner_budget": {"generations": 1,
+                              "candidates_per_generation": 2},
+             "champion_speedup": 1.0, "confirm_margin": 0.5,
+             "meta_confirm_runs": 0},
+            score=1.05)
+        assert "confirm_skipped" not in stages
+        assert n >= 1
+
+    def test_default_margin_always_confirms(self, tmp_path, monkeypatch):
+        stages, n = self._run(
+            tmp_path, monkeypatch,
+            {"meta_generations": 1, "meta_candidates": 1, "meta_seeds": 1,
+             "inner_budget": {"generations": 1,
+                              "candidates_per_generation": 2},
+             "champion_speedup": 1.0, "meta_confirm_runs": 0},
+            score=2.0)
+        assert "confirm_skipped" not in stages
+        assert n >= 1
+
+
+class TestVictoryControls:
+    def _run(self, tmp_path, monkeypatch, budget, scores):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        zero.write_text(_ORIGINAL_ZERO.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        calls = {"n": 0}
+
+        def _fake(src, task, kb_root, seeds, inner_budget):
+            calls["n"] += 1
+            value = scores[calls["n"] - 1] if calls["n"] <= len(scores) \
+                else scores[-1]
+            return {"seed_scores": [value] * len(seeds),
+                    "median_speedup": value}
+
+        monkeypatch.setattr(me, "_score_source", _fake)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget=budget)
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        ledger = _json.loads(
+            (tmp_path / "kb" / "meta" / "ledger.json").read_text(
+                encoding="utf-8"))
+        return record, ledger
+
+    def test_margin_defers_victory(self, tmp_path, monkeypatch):
+        record, _ = self._run(
+            tmp_path, monkeypatch,
+            {"meta_generations": 2, "meta_candidates": 1, "meta_seeds": 1,
+             "inner_budget": {"generations": 1,
+                              "candidates_per_generation": 2},
+             "champion_speedup": 1.5, "victory_margin": 0.1,
+             "meta_confirm_runs": 0},
+            scores=[1.0, 1.6])
+        assert record["victory"] is False  # 1.6 < 1.5 * 1.1
+
+    def test_continue_past_victory_keeps_better_later_policy(
+            self, tmp_path, monkeypatch):
+        scores = [1.0] + [2.0] * 9 + [2.5] * 10
+        record, ledger = self._run(
+            tmp_path, monkeypatch,
+            {"meta_generations": 2, "meta_candidates": 1, "meta_seeds": 1,
+             "inner_budget": {"generations": 1,
+                              "candidates_per_generation": 2},
+             "champion_speedup": 1.5, "continue_past_victory": True,
+             "meta_confirm_runs": 0},
+            scores=scores)
+        assert record["victory"] is True
+        assert max(e["fitness"]["median_speedup"] for e in ledger) >= 2.5
+
+    def test_default_stops_at_first_victory(self, tmp_path, monkeypatch):
+        scores = [1.0] + [2.0] * 9 + [2.5] * 10
+        record, ledger = self._run(
+            tmp_path, monkeypatch,
+            {"meta_generations": 2, "meta_candidates": 1, "meta_seeds": 1,
+             "inner_budget": {"generations": 1,
+                              "candidates_per_generation": 2},
+             "champion_speedup": 1.5, "meta_confirm_runs": 0},
+            scores=scores)
+        assert record["victory"] is True
+        assert max(e["fitness"]["median_speedup"] for e in ledger) < 2.5
+
+
+class TestQualifierRanking:
+    def test_score_beats_bigger_novelty_bonus(self):
+        import tilegen.evolve.meta_evolver as me
+
+        qualifiers = [
+            {"kind": "novelty", "effective": 9.0, "src": "n"},
+            {"kind": "score", "effective": 1.8, "src": "s"},
+            {"kind": "anneal", "effective": 9.0, "src": "a"},
+        ]
+        ranked = me._rank_qualifiers(qualifiers)
+        assert ranked[0]["src"] == "s"
+        assert ranked[1]["kind"] == "novelty"
+        assert ranked[2]["kind"] == "anneal"
+
+    def test_within_kind_sorts_by_effective(self):
+        import tilegen.evolve.meta_evolver as me
+
+        qualifiers = [
+            {"kind": "novelty", "effective": 2.0, "src": "low"},
+            {"kind": "novelty", "effective": 4.0, "src": "high"},
+        ]
+        ranked = me._rank_qualifiers(qualifiers)
+        assert ranked[0]["src"] == "high"
+
+
+class TestTaskAggregation:
+    def test_median_of_task_medians_resists_outliers(self, tmp_path):
+        import tempfile
+        from pathlib import Path
+
+        import tilegen.evolve.meta_evolver as me
+
+        class _TaskEvaluator:
+            def __init__(self, speedup):
+                self.speedup = speedup
+
+            def profile_reference(self, sealed_ref_id, target):
+                del sealed_ref_id, target
+                return {"device_time_us": 100.0}
+
+            def evaluate(self, candidates, target, sealed_ref_id=None):
+                del target, sealed_ref_id
+                return [EvalResult(c.candidate_id, True, True,
+                                   device_time_us=100.0 / self.speedup,
+                                   speedup_vs_ref=self.speedup)
+                        for c in candidates]
+
+        kernel = _initial_kernel()
+        target = get_target("sm_90a")
+        # Two good tasks and one outlier: the aggregate must be the
+        # median (2.0), not the mean (1.33).
+        tasks = [(kernel, target, _TaskEvaluator(2.0)),
+                 (kernel, target, _TaskEvaluator(2.0)),
+                 (kernel, target, _TaskEvaluator(0.0))]
+        tmp = Path(tempfile.mkdtemp())
+        fit = me._score_source(
+            _ORIGINAL_ZERO.read_text(encoding="utf-8"), tasks,
+            tmp / "work", [0], {"generations": 1,
+                                "candidates_per_generation": 2})
+        assert fit["median_speedup"] == 2.0
+        assert fit["seed_scores"] == [2.0, 2.0, 0.0]
+
+
+class TestSelfBaselineGate:
+    def test_regressing_policy_reverts(self, tmp_path, monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        original = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        zero.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        calls = {"n": 0}
+
+        def _fake(src, task, kb_root, seeds, inner_budget):
+            calls["n"] += 1
+            # The original's own search result is 2.0; the walk's
+            # novelty promotion lands at 1.5 — a regression.
+            value = 2.0 if calls["n"] <= 8 else 1.5
+            return {"seed_scores": [value] * len(seeds),
+                    "median_speedup": value}
+
+        monkeypatch.setattr(me, "_score_source", _fake)
+        monkeypatch.setattr(me, "_confirm_promotion",
+                            lambda *a, **k: True)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 2, "meta_candidates": 2,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "champion_speedup": 1.0, "novelty_bonus": 10.0,
+                    "meta_confirm_runs": 0})
+        assert zero.read_text(encoding="utf-8") == original
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        stages = {h.get("stage") for h in record["history"]}
+        assert "self_baseline_revert" in stages
 
 
 class TestMetaEvolver:

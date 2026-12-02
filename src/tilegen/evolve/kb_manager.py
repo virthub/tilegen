@@ -74,8 +74,6 @@ class FileKnowledgeStore:
             json.dumps(payload, indent=2), encoding="utf-8"
         )
 
-    # -- compare-and-swap promotion registry (atomic rename, POSIX) --------
-
     def _registry_path(self) -> Path:
         return self.root / "current_reference.json"
 

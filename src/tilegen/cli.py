@@ -178,6 +178,26 @@ def cmd_evolve(args: argparse.Namespace) -> int:
     from tilegen.ops.attention import build_attention_vtm
 
     initial_kernel = build_attention_vtm(spec, target, variant=cfg.get("variant", "fa2_prefill"))
+    knobs_seed = dict(cfg.get("knobs") or {})
+    if knobs_seed:
+        # Seed the initial kernel's tactical knobs from the conf, so the
+        # search starts near known-good configs instead of mutating
+        # toward them from the builder defaults.
+        from tilegen.ir.topology import TacticalKnobs
+
+        _KNOB_FIELDS = ("tile_m", "tile_n", "tile_k", "pipeline_stages",
+                        "swizzle_mode", "async_wait_depth",
+                        "max_registers_per_thread",
+                        "exp_emulation_ratio", "rescale_threshold")
+        clean = {k: knobs_seed[k] for k in _KNOB_FIELDS
+                 if k in knobs_seed}
+        import dataclasses
+
+        initial_kernel = dataclasses.replace(
+            initial_kernel,
+            topology=dataclasses.replace(
+                initial_kernel.topology,
+                knobs=TacticalKnobs(**clean)))
 
     if not _require_cuda():
         return 1
@@ -199,6 +219,7 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         q, k, v, is_causal=True, sm_scale=spec.scale,
         reference_params=knobs_to_params(initial_kernel.topology.knobs),
         profiler=profiler,
+        iters=int(cfg.get("iters", 20)),
     )
     kb = FileKnowledgeStore(
         args.kb

@@ -1,9 +1,10 @@
 # TileGen
 
 [![CI](https://github.com/virthub/tilegen/actions/workflows/ci.yml/badge.svg)](https://github.com/virthub/tilegen/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/virthub/tilegen)](LICENSE)
 
-> Layout-decoupled tile kernel generation, self-evolution, and AOT execution
-> for LLM inference — [github.com/virthub/tilegen](https://github.com/virthub/tilegen)
+> Layout-decoupled tile kernel generation, self-evolution, and ahead-of-time (AOT) execution
+> for LLM inference
 
 A lightweight, layout-decoupled tile kernel generation, self-evolution, and execution framework for LLM inference across heterogeneous GPUs and Domain-Specific Accelerators (DSAs).
 
@@ -34,7 +35,7 @@ TileGen synthesizes generation-specific Attention and GEMM kernels from hardware
 | **TileGen-DSA / Triton-TLE** | Multi-Chip Accelerators | Lowers VTM tiers and role tags via `TileLang` or `Triton-TLE` (`TLE-Lite` / `TLE-Struct` / `TLE-Raw`), supporting native `INT8`/`MXFP8`/`MXFP4` matrix ops and Vector-pipelined `INT4`/`FP4` dequant. |
 
 
-## 🚀 Installation
+## 📦 Installation
 
 TileGen installs and runs inside a project-local **`.venv/`** managed by [`uv`](https://docs.astral.sh/uv/). `install.sh` bootstraps `uv` if absent, provisions the venv (CPython 3.12), installs build tooling and runtime dependencies, and compiles the zero-compiler-dependency C++ runtime (`libtilegen_runtime`) via scikit-build-core + CMake:
 
@@ -65,13 +66,26 @@ All commands execute directly through `run.sh`, which enforces `uv run --no-sync
 | :--- | :--- |
 | `./run.sh --compile --conf <yaml>` | AOT-compile Attention & QuantGEMM kernels (`--backend-ir tilelang` or `triton_tle`) |
 | `./run.sh --autotune --conf <yaml>` | Constraint-pruned autotuning of tile schedules |
-| `./run.sh --evolve --strategy <name> --conf <yaml>` | Pluggable kernel synthesis & self-evolution (ForgeKernel, Evolutionary, World-Model, RL, Goal-Loop) |
+| `./run.sh --evolve --strategy <name> --conf <yaml>` | Pluggable kernel synthesis & self-evolution (ForgeKernel, Evolutionary, World-Model, RL, Goal-Loop, Zero meta-evolver) |
 | `./run.sh --test` | Unit tests, numerical parity checks (vs. FP64), CUDA Graph capture tests |
 | `./run.sh --verify --conf <yaml>` | End-to-end utilization, dispatch interception & regression gates |
 | `./run.sh --bench --causal --seq-len N --head-dim N` | End-to-end latency and roofline benchmarks |
 | `./run.sh --benchmark <script> …` | Run a harness from `benchmarks/` (flags are forwarded) |
 | `./run.sh --benchmark pspkv_tilegen_bench …` | Fork-dependent vLLM-PSP-KV harnesses (set `TILEGEN_BENCH_PYTHON` / `TILEGEN_BENCH_PYTHONPATH` overrides) |
 | `./run.sh --clean` (add `--clean-all` for `.venv/`) | Clean dynamically generated files |
+
+**Ahead-of-time execution.** `./run.sh --compile --conf <yaml>` lowers the
+VTM kernel to backend artifacts (TileLang or Triton-TLE) and stores them
+keyed by the kernel's semantic SHA-256; at serving time the
+zero-compiler-dependency `tilegen._C` dispatcher resolves that hash and
+runs the precompiled kernel — no compiler or synthesis dependency ships
+to production.
+
+**Global configuration.** `conf/tilegen.yaml` (optional) carries the
+`api_config` block (LLM providers for reflection and agent strategies;
+env-var precedence) and the `evolve` block — global meta-evolver budget
+defaults that apply underneath the campaign conf, which wins on key
+conflicts.
 
 ### ⚙️ Codegen tiers
 
@@ -138,13 +152,23 @@ static/smoke gates, LCB confirmation, champion baseline).  The conf's
   the next probes from the scored-variant archive.
 - `value_gamma` — bootstrapped value planning V(p) = r + gamma * max V(next)
   over the archive (horizon-aware probes; 0.9 in the example conf).
-- `portfolio: true` — three behavior-descriptor policy niches
-  (exploit/explore/robust) with cross-niche parent selection.
 - `replay_ledger` / `env_shift_threshold` — cross-campaign memory: prior
   campaigns' scored policies warm-start the planner, and a moved champion
   bar reopens exploration.
-- `llm_reflect: true` — after-action LLM reflection writes strategy lessons
-  and parks gated policy / budget-knob / portfolio proposals for review.
+- `anneal_regret_budget` — bounded-regret acceptance lets the walk cross
+  deceptive barriers a score-greedy search cannot.
+- `lineage_discount` / `credits_revive` — discounted deep lineage credit,
+  and re-incubating credited ancestors when the exploit niche stagnates.
+- `portfolio: true` — three behavior-descriptor niches
+  (exploit/explore/robust) with cross-niche parent selection; persisted
+  across campaigns with `reload_portfolio`.  `tabu_campaigns` keeps
+  exhausted regions soft-tabu'd for N campaigns.
+- `apply_knob_proposals` — fold the newest review-parked budget proposal
+  into the next campaign (the meta-evolver tunes its own hyperparameters).
+- `llm_reflect: true` (opt-in; `false` by default) — after-action LLM
+  reflection writes strategy lessons and parks gated policy / budget-knob
+  / portfolio proposals for review; `notebook_entries` bounds the
+  strategy-notebook context.
 
 ## 📄 License
 

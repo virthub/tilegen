@@ -50,9 +50,6 @@ def _task_seq(task) -> int:
     return int(q.shape[2].value)
 
 
-# ---- landscapes: reward(src, task) ----------------------------------------
-
-
 def _valley(src, task):
     del task
     pw = me._policy_values(src)["plateau_window"]
@@ -134,7 +131,6 @@ def _run(tmp_path, monkeypatch, reward, budget, seeds=_SEEDS):
     best_reward = 1.0
     stage_sets = []
     for _seed in seeds:
-        budget["meta_seed"] = _seed
         engine = me.MetaEvolverEngine(seed=_seed)
         engine.run_campaign(
             _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
@@ -170,9 +166,10 @@ def _on(tmp_path, monkeypatch, reward, **kw):
     budget = {
         "meta_generations": 10, "meta_candidates": 3, "meta_seeds": 1,
         "inner_budget": {"generations": 1, "candidates_per_generation": 2},
-        # A high bar so a near-peak win cannot trigger the victory
-        # shortcut before the global optimum is reached.
-        "champion_speedup": 1.95, "meta_confirm_runs": 0,
+        # victory_margin (not a raised bar): a near-peak win cannot end
+        # the search early, but the promotion bar stays honest at 1.5.
+        "champion_speedup": 1.5, "victory_margin": 0.3,
+        "meta_confirm_runs": 0,
         "value_gamma": 0.9, "surrogate": True, "novelty_bonus": 10.0,
         "anneal_accept_prob": 1.0, "anneal_margin": 1.0,
         "incubation": 2, "portfolio": True,

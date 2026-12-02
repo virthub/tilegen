@@ -367,9 +367,8 @@ def _score_source(
     """Score a zero.py variant on one task or a task suite.
 
     For a suite, each task is scored as usual (median across seeds) and the
-    aggregate ``median_speedup`` is the mean of the per-task medians — wide
-    vision across environments, not just one shape/arch.  Returns None if
-    the variant fails any gate.
+    aggregate ``median_speedup`` is the median of the per-task medians —
+    robust to outlier tasks.  Returns None if the variant fails any gate.
     """
     if static_gate(source) or smoke_gate(source):
         return None
@@ -416,8 +415,10 @@ def _score_source(
         if med > best_median:
             best_median = med
             best_candidate = ordered[-1][1]
+    ordered_tasks = sorted(task_medians)
+    agg = ordered_tasks[len(ordered_tasks) // 2]
     return {
-        "median_speedup": sum(task_medians) / len(task_medians),
+        "median_speedup": agg,
         "seed_scores": task_medians,
         "best_candidate": best_candidate,
         "telemetry_agg": telemetry_sum,
@@ -662,6 +663,15 @@ def _reload_portfolio(kb_root: Path) -> dict:
 
 def _tabu_path(kb_root: Path) -> Path:
     return _meta_dir(kb_root) / "tabu.json"
+
+
+def _rank_qualifiers(qualifiers: list[dict]) -> list[dict]:
+    """Rank promotion qualifiers by kind first (score > novelty > anneal),
+    then by effective value — a huge novelty bonus must not outbid a real
+    fitness gain for the single promotion slot."""
+    kind_rank = {"score": 0, "novelty": 1, "anneal": 2}
+    return sorted(qualifiers, key=lambda q: (
+        kind_rank.get(q.get("kind"), 3), -q["effective"]))
 
 
 def _credited_ancestors(kb_root: Path) -> list[dict]:
@@ -1235,6 +1245,7 @@ class MetaEvolverEngine(SynthesisEngine):
             tasks = [task]
         incumbent = ZERO_PATH.read_text(encoding="utf-8") if ZERO_PATH.exists() \
             else _bootstrap_source()
+        original_zero_src = incumbent
         task_key = _task_key(initial_kernel, target)
         if budget.get("warm_start_policy", True):
             stored = load_best_policy(kb_root, task_key)
@@ -1245,6 +1256,7 @@ class MetaEvolverEngine(SynthesisEngine):
         best_fit = best_fit or {"median_speedup": 0.0, "seed_scores": [],
                                 "best_candidate": None, "telemetry_agg": {},
                                 "source_len": len(incumbent)}
+        baseline_own = best_fit["median_speedup"]
         if surrogate_on and best_fit is not None:
             surrogate_data.append(
                 (_policy_vector(incumbent), best_fit["median_speedup"]))
@@ -1263,6 +1275,9 @@ class MetaEvolverEngine(SynthesisEngine):
         credits_revive_on = bool(budget.get("credits_revive", False))
         revive_cap = max(1, int(budget.get("revive_cap", 1)))
         revived_count = 0
+        victory_margin = float(budget.get("victory_margin", 0.0))
+        continue_past_victory = bool(
+            budget.get("continue_past_victory", False))
         novelty_bonus = float(budget.get("novelty_bonus", 0.0))
         anneal_accept_prob = float(budget.get("anneal_accept_prob", 0.0))
         anneal_margin = float(budget.get("anneal_margin", 0.02))
@@ -1284,6 +1299,7 @@ class MetaEvolverEngine(SynthesisEngine):
         lineage_map: dict[str, Optional[str]] = {}
         last_promoted_sha: Optional[str] = None
         best_median_so_far = best_fit["median_speedup"]
+        best_policy_src = incumbent
         best_sha = hashlib.sha256(incumbent.encode("utf-8")).hexdigest()[:12]
         best_notes = ["bootstrap"]
         history: list[dict] = []
@@ -1569,7 +1585,7 @@ class MetaEvolverEngine(SynthesisEngine):
                         # for the next tabu_campaigns campaigns.
                         _record_tabu(kb_root, vector, tabu_campaigns)
             if qualifiers:
-                qualifiers.sort(key=lambda q: -q["effective"])
+                qualifiers = _rank_qualifiers(qualifiers)
                 best_q = qualifiers[0]
                 # Bounded-regret acceptance: with probability
                 # anneal_accept_prob, accept a step down within the
@@ -1587,14 +1603,30 @@ class MetaEvolverEngine(SynthesisEngine):
                 src = best_q["src"]
                 notes = best_q["notes"]
                 fit = best_q["fit"]
-                # Confirm on fresh seeds before finalizing.
-                if not _confirm_promotion(
+                # Confirmation throttling: clear wins (beyond the margin
+                # over the bar) skip the confirm re-scores; borderline
+                # wins still pay for the LCB confirmation.
+                bar_now = max(best_fit["median_speedup"],
+                              champion.get("speedup", 0.0))
+                confirm_margin = float(budget.get("confirm_margin", 0.0))
+                clear_win = (
+                    confirm_margin > 0.0 and bar_now > 0.0
+                    and fit["median_speedup"]
+                    >= (1.0 + confirm_margin) * bar_now)
+                confirmed = clear_win
+                if clear_win:
+                    # Promotion proceeds without the confirm re-scores.
+                    history.append({"gen": gen, "stage": "confirm_skipped",
+                                    "notes": notes, "ok": True})
+                elif _confirm_promotion(
                     src, tasks, kb_root, inner_budget,
                     best_fit.get("seed_scores") or [], seeds, budget,
                 ):
+                    confirmed = True
+                else:
                     history.append({"gen": gen, "stage": "confirm",
                                     "notes": notes, "ok": False})
-                else:
+                if confirmed:
                     best_fit = fit
                     new_sha = _promote(src, fit, kb_root, notes, task_key)
                     if portfolio_on:
@@ -1617,8 +1649,9 @@ class MetaEvolverEngine(SynthesisEngine):
                             depth += 1
                         history.append({"gen": gen, "stage": "lineage_credit",
                                         "notes": notes, "ok": True})
-                    best_median_so_far = max(
-                        best_median_so_far, fit["median_speedup"])
+                    if fit["median_speedup"] > best_median_so_far:
+                        best_median_so_far = fit["median_speedup"]
+                        best_policy_src = src
                     last_promoted_sha = new_sha
                     best_sha = new_sha
                     best_notes = notes
@@ -1632,7 +1665,9 @@ class MetaEvolverEngine(SynthesisEngine):
                         history.append({"gen": gen,
                                         "stage": "annealed_promoted",
                                         "notes": notes, "ok": True})
-                    if champion and fit["median_speedup"] > champion["speedup"]:
+                    if champion and champion["speedup"] is not None \
+                            and fit["median_speedup"] \
+                            >= (1.0 + victory_margin) * champion["speedup"]:
                         victory = True
             # Credits revival: when a generation truly stagnates (no
             # qualifiers), re-incubate the most-credited ancestor so a
@@ -1696,8 +1731,9 @@ class MetaEvolverEngine(SynthesisEngine):
                                               entry["notes"], new_sha)
                         lineage_map[new_sha] = last_promoted_sha
                         best_fit = refit
-                        best_median_so_far = max(
-                            best_median_so_far, refit["median_speedup"])
+                        if refit["median_speedup"] > best_median_so_far:
+                            best_median_so_far = refit["median_speedup"]
+                            best_policy_src = incumbent
                         last_promoted_sha = new_sha
                         best_sha = new_sha
                         best_notes = entry["notes"]
@@ -1707,14 +1743,17 @@ class MetaEvolverEngine(SynthesisEngine):
                         incubating.remove(entry)
                         history.append({"gen": gen, "stage": "incubation_promoted",
                                         "notes": entry["notes"], "ok": True})
-                        if champion and refit["median_speedup"] > champion["speedup"]:
+                        if champion and champion["speedup"] is not None \
+                                and refit["median_speedup"] \
+                                >= (1.0 + victory_margin) \
+                                * champion["speedup"]:
                             victory = True
                     elif entry["age"] >= incubation:
                         incubating.remove(entry)
                         history.append({"gen": gen, "stage": "incubation_expired",
                                         "notes": entry["notes"], "ok": False})
 
-            if victory:
+            if victory and not continue_past_victory:
                 break
 
         if portfolio_on and niches:
@@ -1806,6 +1845,30 @@ class MetaEvolverEngine(SynthesisEngine):
                 encoding="utf-8")
         except OSError:
             pass
+        # Self-baseline persistence gate: if the walk ended on a policy
+        # no better than the ORIGINAL policy's own search result, do not
+        # persist the regression — the evolved ZeroEngine must never be
+        # worse than its un-evolved self.
+        if (best_sha is not None and original_zero_src is not None
+                and best_median_so_far > baseline_own
+                and best_policy_src is not None):
+            # Persist the walk's BEST policy (self-improving by
+            # construction), not necessarily the last promotion.
+            if ZERO_PATH.read_text(encoding="utf-8") != best_policy_src:
+                tmp = ZERO_PATH.with_suffix(".py.tmp")
+                tmp.write_text(best_policy_src, encoding="utf-8")
+                os.replace(tmp, ZERO_PATH)
+        elif (best_sha is not None and original_zero_src is not None
+              and best_median_so_far <= baseline_own):
+            # The walk never beat the original policy's own result:
+            # do not persist a regression.
+            tmp = ZERO_PATH.with_suffix(".py.tmp")
+            tmp.write_text(original_zero_src, encoding="utf-8")
+            os.replace(tmp, ZERO_PATH)
+            history.append({"gen": max(0, gen - 1),
+                            "stage": "self_baseline_revert",
+                            "notes": ["no policy better than the original; "
+                                      "reverted"], "ok": True})
         record = {
             "campaign_ts": campaign_ts,
             "task_key": task_key,

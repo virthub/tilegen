@@ -44,7 +44,6 @@ export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/tilegen-uv-cache}"
 export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-${TMPDIR:-/tmp}/tilegen-uv-python}"
 mkdir -p "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
 
-# --- 0. Optional third-party sources (removed by `./run.sh --clean`) ---------
 if [[ "$WITH_VLLM_PSPKV" -eq 1 ]]; then
   THIRD_PARTY="$HERE/third_party"
   DEST="$THIRD_PARTY/vllm-pspkv"

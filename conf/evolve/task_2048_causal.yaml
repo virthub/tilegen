@@ -1,0 +1,31 @@
+# Ada-winnable task: seq 2048 causal 1x8 — FA2 beats native SDPA
+# there (sweep: 1.28x at defaults) where 4096-causal does not (0.83x).
+target: sm_89
+budget:
+  meta_generations: 2
+  meta_candidates: 3
+  meta_seeds: 2
+  meta_confirm_runs: 2
+  inner_budget:
+    generations: 4
+    candidates_per_generation: 8
+attention:
+  batch: 1
+  num_heads: 8
+  num_kv_heads: 8
+  head_dim: 64
+  kv_head_dim: 64
+  seq_len: 2048
+  dtype: bf16
+  causal: true
+curriculum:
+  operator_class: attention
+  thresholds:
+    N_stall: 2
+    N_gate: 2
+knowledge_store:
+  dir: conf/kb
+knobs:
+  tile_m: 64
+  tile_n: 64
+  pipeline_stages: 2

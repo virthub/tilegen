@@ -20,11 +20,16 @@ def backend_for_kernel(kernel: VTMKernel) -> str:
 
 
 def knobs_to_params(knobs) -> dict:
-    """Map VTM ``TacticalKnobs`` to ``flash_attention_forward`` parameters."""
+    """Map VTM ``TacticalKnobs`` to kernel launcher parameters.
+
+    ``num_warps`` stays at the kernel's proven default (4): deriving it
+    from ``tile_m`` hid the winning 64x64/4-warp configuration from the
+    search (measured 1.45x vs SDPA).
+    """
     return {
         "block_m": knobs.tile_m,
         "block_n": knobs.tile_n,
-        "num_warps": max(1, knobs.tile_m // 32),
+        "num_warps": 4,
         "num_stages": knobs.pipeline_stages,
     }
 
@@ -246,10 +251,33 @@ class TritonAttentionEvaluator(KernelEvaluator):
         return results
 
     def profile_reference(self, sealed_ref_id: str, target: TargetSpec) -> dict:
+        """Time the honest baseline: native SDPA on the same tensors.
+
+        ``speedup_vs_ref`` is therefore the ratio against PyTorch's
+        SDPA, not against another TileGen kernel — the metric the
+        meta-evolver must actually beat.
+        """
         del target
         if self._ref_time_us is None:
-            self._ref_time_us = self._time_config(self.reference_params)
-        return {"sealed_ref_id": sealed_ref_id, "device_time_us": self._ref_time_us}
+            import time
+
+            import torch
+            import torch.nn.functional as F
+
+            fn = lambda: F.scaled_dot_product_attention(
+                self.q, self.k, self.v, is_causal=self.is_causal,
+                scale=self.sm_scale)
+            for _ in range(5):
+                fn()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(self.iters):
+                fn()
+            torch.cuda.synchronize()
+            self._ref_time_us = (time.perf_counter() - t0) \
+                / self.iters * 1e6
+        return {"sealed_ref_id": sealed_ref_id,
+                "device_time_us": self._ref_time_us}
 
 
 class GeneratedKernelEvaluator(KernelEvaluator):
