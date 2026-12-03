@@ -724,11 +724,44 @@ def _tabu_path(kb_root: Path) -> Path:
     return _meta_dir(kb_root) / "tabu.json"
 
 
+def _spec_threshold(base: float, acceptance: Optional[float],
+                    gain: float = 0.2) -> float:
+    """Self-tuning spec threshold: a low spec->confirmation acceptance
+    rate raises the bar (the spec signal is unreliable); a high rate
+    lowers it (trust the spec more).  Clamped to [0.3, 0.9]."""
+    if acceptance is None:
+        return base
+    return max(0.3, min(0.9, base + (0.5 - acceptance) * gain))
+
+
+def _spec_gain(stats: dict, base_gain: float = 0.2) -> float:
+    """The threshold-adaptation gain conditioned on the spec baseline:
+    rejected candidates that had LARGE margins over the baseline mean
+    the spec is miscalibrated — adapt faster (larger gain, capped)."""
+    rej_mean = stats.get("rejected_margin_mean") or 0.0
+    conf_mean = stats.get("confirmed_margin_mean") or 0.0
+    ratio = rej_mean / max(0.01, conf_mean)
+    return max(0.05, min(0.6, base_gain * (1.0 + ratio)))
+
+
+def _spec_clear_win(best_q: dict, spec_baseline: float,
+                    spec_margin: float, fit_median: float,
+                    bar_now: float) -> bool:
+    """A spec-kind candidate with a decisive spec margin AND a
+    non-regressing GPU fit may skip the confirm re-scores."""
+    if best_q.get("kind") != "spec":
+        return False
+    if spec_margin <= 0.0:
+        return False
+    return (best_q.get("spec_score", -1.0) >= spec_baseline + spec_margin
+            and fit_median >= bar_now)
+
+
 def _rank_qualifiers(qualifiers: list[dict]) -> list[dict]:
-    """Rank promotion qualifiers by kind first (score > novelty > anneal),
-    then by effective value — a huge novelty bonus must not outbid a real
-    fitness gain for the single promotion slot."""
-    kind_rank = {"score": 0, "novelty": 1, "anneal": 2}
+    """Rank promotion qualifiers by kind first (score > spec > novelty >
+    anneal), then by effective value — a huge novelty bonus must not
+    outbid a real fitness gain for the single promotion slot."""
+    kind_rank = {"score": 0, "spec": 1, "novelty": 2, "anneal": 3}
     return sorted(qualifiers, key=lambda q: (
         kind_rank.get(q.get("kind"), 3), -q["effective"]))
 
@@ -1321,6 +1354,13 @@ class MetaEvolverEngine(SynthesisEngine):
                             if (_meta_dir(kb_root)
                                 / f"policy_{task_key}.json").exists()
                             else None)
+        _spec_artifacts = ("spec_scores.json", "spec_outcomes.json",
+                           "spec_stats.json")
+        _spec_snaps = {
+            name: ((_meta_dir(kb_root) / name).read_text(encoding="utf-8")
+                   if (_meta_dir(kb_root) / name).exists() else None)
+            for name in _spec_artifacts
+        }
         if budget.get("warm_start_policy", True):
             stored = load_best_policy(kb_root, task_key)
             if stored:
@@ -1376,6 +1416,73 @@ class MetaEvolverEngine(SynthesisEngine):
         fd_both_directions = bool(budget.get("fd_both_directions", False))
         gradient_scale = float(budget.get("gradient_scale", 1.0))
         gradient_min_slope = float(budget.get("gradient_min_slope", 0.0))
+        spec_fitness = bool(budget.get("spec_fitness", False))
+        spec_threshold = float(budget.get("spec_threshold", 0.6))
+        spec_cache: dict[str, float] = {}
+        spec_qualified = 0
+        spec_confirmed = 0
+        spec_outcomes: list = []
+        spec_weights: dict[str, float] = {}
+        spec_baseline: float = -1.0
+        if spec_fitness:
+            # Persistent spec cache: re-campaigns skip re-scoring the
+            # policies they already measured.
+            spec_cache_path = _meta_dir(kb_root) / "spec_scores.json"
+            if spec_cache_path.exists():
+                try:
+                    loaded = json.loads(
+                        spec_cache_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        spec_cache = {k: float(v)
+                                      for k, v in loaded.items()}
+                except (json.JSONDecodeError, OSError, ValueError):
+                    spec_cache = {}
+            # Spec self-baseline: the incumbent policy's own spec score
+            # is the no-regression floor for spec-kind promotions.
+            from tilegen.evolve.spec import spec_conformance as _spec_cc
+
+            original_sha = hashlib.sha256(
+                original_zero_src.encode("utf-8")).hexdigest()[:12]
+            if original_sha in spec_cache:
+                spec_baseline = spec_cache[original_sha]
+            else:
+                spec_baseline, _baseline_report = _spec_cc(
+                    original_zero_src, weights=spec_weights or None)
+                spec_cache[original_sha] = spec_baseline
+                spec_cache_path.write_text(
+                    json.dumps(spec_cache, indent=2), encoding="utf-8")
+            # Self-tuning: the previous campaign's acceptance rate
+            # adjusts this campaign's threshold.
+            stats_path = _meta_dir(kb_root) / "spec_stats.json"
+            if stats_path.exists():
+                try:
+                    stats = json.loads(
+                        stats_path.read_text(encoding="utf-8"))
+                    q = int(stats.get("qualified", 0))
+                    c = int(stats.get("confirmed", 0))
+                    acceptance = (c / q) if q else None
+                    spec_threshold = _spec_threshold(
+                        spec_threshold, acceptance,
+                        gain=_spec_gain(stats))
+                except (json.JSONDecodeError, OSError, ValueError,
+                        ZeroDivisionError):
+                    pass
+            from tilegen.evolve.spec import learn_weights
+
+            outcomes_path = _meta_dir(kb_root) / "spec_outcomes.json"
+            if outcomes_path.exists():
+                try:
+                    stored = json.loads(
+                        outcomes_path.read_text(encoding="utf-8"))
+                    spec_weights = learn_weights(
+                        [(dict(e[0]), float(e[1])) for e in stored
+                         if len(e) >= 2])
+                except (json.JSONDecodeError, OSError, ValueError,
+                        TypeError):
+                    spec_weights = {}
+                except (json.JSONDecodeError, OSError, ValueError,
+                        ZeroDivisionError):
+                    pass
         incubating: list[dict] = []
         lineage_map: dict[str, Optional[str]] = {}
         last_promoted_sha: Optional[str] = None
@@ -1687,6 +1794,46 @@ class MetaEvolverEngine(SynthesisEngine):
                         # Negative memory: exhausted variants are tabu'd
                         # for the next tabu_campaigns campaigns.
                         _record_tabu(kb_root, vector, tabu_campaigns)
+            if spec_fitness and qualifiers:
+                # The indirect evolving function: score the top promotion
+                # candidates against the distilled spec (CPU-only); a
+                # candidate that conforms well becomes a spec qualifier
+                # between score and novelty.
+                from tilegen.evolve.spec import spec_conformance
+
+                ranked_pre = sorted(
+                    qualifiers, key=lambda q: -q["effective"])[:2]
+                for q in ranked_pre:
+                    sha = hashlib.sha256(
+                        q["src"].encode("utf-8")).hexdigest()[:12]
+                    if sha not in spec_cache:
+                        score, report = spec_conformance(
+                            q["src"], weights=spec_weights or None)
+                        spec_cache[sha] = score
+                        q["spec_report"] = report
+                        spec_cache_path = (_meta_dir(kb_root)
+                                           / "spec_scores.json")
+                        spec_cache_path.write_text(
+                            json.dumps(spec_cache, indent=2),
+                            encoding="utf-8")
+                    q["spec_score"] = spec_cache[sha]
+                best_spec = max(ranked_pre,
+                                key=lambda q: q["spec_score"])
+                if (best_spec["spec_score"] >= spec_threshold
+                        and best_spec["spec_score"] > spec_baseline):
+                    spec_qualified += 1
+                    qualifiers.append({
+                        "src": best_spec["src"],
+                        "notes": best_spec["notes"]
+                        + [f"spec: {best_spec['spec_score']:.2f}"],
+                        "fit": best_spec["fit"], "kind": "spec",
+                        "effective": best_spec["effective"],
+                        "novelty": best_spec["novelty"],
+                        "spec_score": best_spec["spec_score"],
+                        "spec_report": best_spec.get("spec_report", {})})
+                    history.append({"gen": gen, "stage": "spec_qualified",
+                                    "notes": [f"{best_spec['spec_score']:.2f}"],
+                                    "ok": True})
             if qualifiers:
                 qualifiers = _rank_qualifiers(qualifiers)
                 best_q = qualifiers[0]
@@ -1716,6 +1863,10 @@ class MetaEvolverEngine(SynthesisEngine):
                     confirm_margin > 0.0 and bar_now > 0.0
                     and fit["median_speedup"]
                     >= (1.0 + confirm_margin) * bar_now)
+                clear_win = clear_win or _spec_clear_win(
+                    best_q, spec_baseline,
+                    float(budget.get("spec_margin", 0.15)),
+                    fit["median_speedup"], bar_now)
                 confirmed = clear_win
                 if clear_win:
                     # Promotion proceeds without the confirm re-scores.
@@ -1729,7 +1880,17 @@ class MetaEvolverEngine(SynthesisEngine):
                 else:
                     history.append({"gen": gen, "stage": "confirm",
                                     "notes": notes, "ok": False})
+                if best_q.get("kind") == "spec" and not confirmed:
+                    spec_outcomes.append(
+                        (best_q.get("spec_report", {}), 0,
+                         best_q.get("spec_score", 0.0) - spec_baseline))
                 if confirmed:
+                    if best_q.get("kind") == "spec":
+                        spec_confirmed += 1
+                        spec_outcomes.append(
+                            (best_q.get("spec_report", {}), 1,
+                             best_q.get("spec_score", 0.0)
+                             - spec_baseline))
                     best_fit = fit
                     new_sha = _promote(src, fit, kb_root, notes, task_key)
                     if portfolio_on:
@@ -1950,6 +2111,46 @@ class MetaEvolverEngine(SynthesisEngine):
                 encoding="utf-8")
         except OSError:
             pass
+        if spec_fitness:
+            stats_path = _meta_dir(kb_root) / "spec_stats.json"
+            margins_ok = [m for _r, o, m in spec_outcomes if o == 1]
+            margins_bad = [m for _r, o, m in spec_outcomes if o == 0]
+            stats_payload = {
+                "qualified": spec_qualified,
+                "confirmed": spec_confirmed,
+                "confirmed_margin_mean": (
+                    sum(margins_ok) / len(margins_ok)
+                    if margins_ok else 0.0),
+                "rejected_margin_mean": (
+                    sum(margins_bad) / len(margins_bad)
+                    if margins_bad else 0.0),
+            }
+            stats_path.write_text(
+                json.dumps(stats_payload, indent=2),
+                encoding="utf-8")
+            # Persist the spec->confirmation outcome pairs (deduped by
+            # report content, capped) for the next campaign's weight fit.
+            from tilegen.evolve.spec import learn_weights
+
+            outcomes_path = _meta_dir(kb_root) / "spec_outcomes.json"
+            stored: list = []
+            if outcomes_path.exists():
+                try:
+                    stored = json.loads(
+                        outcomes_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    stored = []
+            seen = set()
+            for entry in stored:
+                if len(entry) >= 2:
+                    seen.add((tuple(sorted(entry[0].items())), entry[1]))
+            for report, outcome, margin in spec_outcomes:
+                key = (tuple(sorted(report.items())), outcome)
+                if key not in seen:
+                    stored.append([report, outcome, margin])
+                    seen.add(key)
+            outcomes_path.write_text(
+                json.dumps(stored[-64:], indent=2), encoding="utf-8")
         # Self-baseline persistence gate: if the walk ended on a policy
         # no better than the ORIGINAL policy's own search result, do not
         # persist the regression — the evolved ZeroEngine must never be
@@ -1977,6 +2178,9 @@ class MetaEvolverEngine(SynthesisEngine):
                 (_meta_dir(kb_root) / "portfolio.json", _portfolio_snap),
                 (_meta_dir(kb_root) / f"policy_{task_key}.json",
                  _policy_mem_snap),
+            ) + tuple(
+                (_meta_dir(kb_root) / name, _spec_snaps[name])
+                for name in _spec_artifacts
             ):
                 if snap is None:
                     snap_path.unlink(missing_ok=True)

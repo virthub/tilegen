@@ -63,6 +63,7 @@ fi
 
 if [[ -z "$SUB" ]]; then
   echo "usage: ./run.sh --compile|--autotune|--evolve|--test|--selftest|--verify|--bench|--benchmark <script>|--clean|--clean-all [opts]" >&2
+  echo "meta-evolver: ./run.sh --evolve --strategy zero --conf conf/evolve/task_4096_causal.yaml --kb conf/kb" >&2
   exit 2
 fi
 

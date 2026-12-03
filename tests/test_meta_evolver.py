@@ -2074,6 +2074,187 @@ class TestGradientAscent:
         assert "gradient" in origins
 
 
+class TestSpecConformance:
+    def test_spec_discriminates_policy_quality(self):
+        import tilegen.evolve.meta_evolver as me
+        from tilegen.evolve.spec import spec_conformance
+
+        base = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        good = spec_conformance(
+            me._set_policy(base, {"plateau_window": 6}))[0]
+        bad = spec_conformance(
+            me._set_policy(base, {"plateau_window": 1,
+                                  "default_generations": 1}))[0]
+        assert good > bad
+        assert good >= 0.4
+
+    def test_spec_ranks_between_score_and_novelty(self):
+        import tilegen.evolve.meta_evolver as me
+
+        qualifiers = [
+            {"kind": "novelty", "effective": 9.0, "src": "n"},
+            {"kind": "spec", "effective": 1.6, "src": "sp"},
+            {"kind": "score", "effective": 1.8, "src": "s"},
+        ]
+        ranked = me._rank_qualifiers(qualifiers)
+        assert [q["src"] for q in ranked] == ["s", "sp", "n"]
+
+
+class TestSpecSelfTuning:
+    def test_weight_learner_prefers_predictive_properties(self):
+        from tilegen.evolve.spec import learn_weights
+
+        outcomes = [({"escape_valley": 0.9, "escape_needle": 0.1,
+                      "coverage": 0.5}, 1.0)] * 6
+        outcomes += [({"escape_valley": 0.1, "escape_needle": 0.9,
+                       "coverage": 0.5}, 0.0)] * 6
+        w = learn_weights(outcomes)
+        assert w["escape_valley"] > w["escape_needle"]
+
+    def test_acceptance_adjusts_the_threshold(self):
+        import tilegen.evolve.meta_evolver as me
+
+        assert me._spec_threshold(0.6, None) == 0.6
+        # Spec candidates always fail confirmation: raise the bar.
+        assert me._spec_threshold(0.6, 0.0) == 0.7
+        # They always pass: lower it.
+        assert me._spec_threshold(0.6, 1.0) == 0.5
+        # Clamped.
+        assert me._spec_threshold(0.9, 0.0, gain=0.5) == 0.9
+        assert me._spec_threshold(0.3, 1.0, gain=0.5) == 0.3
+
+
+class TestSpecSelfBaseline:
+    def test_spec_baseline_blocks_spec_regressions(self, tmp_path,
+                                                  monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+        import tilegen.evolve.spec as spec_mod
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        original = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        zero.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        monkeypatch.setattr(
+            me, "_score_source",
+            lambda src, task, kb_root, seeds, inner_budget: {
+                "seed_scores": [1.5] * len(seeds), "median_speedup": 1.5})
+        monkeypatch.setattr(me, "_confirm_promotion",
+                            lambda *a, **k: True)
+        scores = {}
+
+        def _fake_spec(src, weights=None):
+            sha = src[:200]
+            return scores.get(sha, 0.9), {}
+
+        monkeypatch.setattr(spec_mod, "spec_conformance", _fake_spec)
+        # The original policy's own spec score is 0.7 (the baseline);
+        # every candidate scores 0.65 — below the baseline.
+        scores[original[:200]] = 0.7
+        import hashlib
+
+        orig_sha = hashlib.sha256(
+            original.encode("utf-8")).hexdigest()[:12]
+        scores = {"__orig__": 0.7}
+
+        def _fake_spec2(src, weights=None):
+            del weights
+            # the candidate srcs differ from the original
+            return (0.7 if src == original else 0.65), {}
+
+        monkeypatch.setattr(spec_mod, "spec_conformance", _fake_spec2)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 1, "meta_candidates": 1,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "champion_speedup": 1.0, "novelty_bonus": 10.0,
+                    "meta_confirm_runs": 0,
+                    "spec_fitness": True, "spec_threshold": 0.6})
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        stages = {h.get("stage") for h in record["history"]}
+        # The candidates never exceed the 0.7 baseline: no spec qualifier.
+        assert "spec_qualified" not in stages
+
+    def test_revert_restores_spec_artifacts(self, tmp_path, monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        meta = tmp_path / "kb" / "meta"
+        meta.mkdir(parents=True)
+        pre = {"abc123": 0.9}
+        (meta / "spec_scores.json").write_text(_json.dumps(pre))
+        zero = tmp_path / "zero.py"
+        original = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        zero.write_text(original, encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        calls = {"n": 0}
+
+        def _fake(src, task, kb_root, seeds, inner_budget):
+            calls["n"] += 1
+            value = 2.0 if calls["n"] <= 8 else 1.5
+            return {"seed_scores": [value] * len(seeds),
+                    "median_speedup": value}
+
+        monkeypatch.setattr(me, "_score_source", _fake)
+        monkeypatch.setattr(me, "_confirm_promotion",
+                            lambda *a, **k: True)
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 2, "meta_candidates": 2,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "champion_speedup": 1.0, "novelty_bonus": 10.0,
+                    "meta_confirm_runs": 0})
+        restored = _json.loads((meta / "spec_scores.json").read_text(
+            encoding="utf-8"))
+        assert restored == pre
+
+
+class TestSpecClearWin:
+    def test_clear_spec_win_skips_confirmation(self):
+        import tilegen.evolve.meta_evolver as me
+
+        q = {"kind": "spec", "spec_score": 0.85}
+        assert me._spec_clear_win(q, 0.6, 0.15, 1.6, 1.5) is True
+        # GPU fit below the bar: no skip.
+        assert me._spec_clear_win(q, 0.6, 0.15, 1.4, 1.5) is False
+        # Spec score below baseline + margin: no skip.
+        assert me._spec_clear_win(q, 0.6, 0.15, 1.6, 1.5) is True
+        q2 = {"kind": "spec", "spec_score": 0.7}
+        assert me._spec_clear_win(q2, 0.6, 0.15, 1.6, 1.5) is False
+        # Non-spec candidates never skip via this path.
+        q3 = {"kind": "score"}
+        assert me._spec_clear_win(q3, 0.0, 0.15, 9.9, 0.0) is False
+
+
+class TestSpecGain:
+    def test_rejected_big_margins_raise_the_gain(self):
+        import tilegen.evolve.meta_evolver as me
+
+        assert me._spec_gain({}, 0.2) == 0.2
+        # Rejected candidates had large margins: adapt faster.
+        g = me._spec_gain({"rejected_margin_mean": 0.3,
+                           "confirmed_margin_mean": 0.1}, 0.2)
+        assert g > 0.2
+        # Balanced margins: near the base gain.
+        g2 = me._spec_gain({"rejected_margin_mean": 0.1,
+                            "confirmed_margin_mean": 0.1}, 0.2)
+        assert abs(g2 - 0.4) < 1e-9
+        # Clamped.
+        assert me._spec_gain({"rejected_margin_mean": 1.0,
+                              "confirmed_margin_mean": 0.01}, 0.2) == 0.6
+
+
 class TestMetaEvolver:
     def test_get_engine_registration(self):
         assert isinstance(get_engine("zero"), ZeroEvolveEngine)

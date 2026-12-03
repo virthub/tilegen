@@ -21,7 +21,7 @@ Modern LLM serving workloads demand extreme kernel efficiency across rapidly evo
 
 Serving integrations ship out of the box for **PyTorch SDPA**, **vLLM** (Out-of-Tree plugin), and **[vLLM-PSP-KV](https://github.com/virthub/vllm-pspkv)** (`TILEGEN_PSPKV`, a Triton decode backend for the fork's multi-precision byte cache).
 
-## 🏗️ Supported Architectures, Quantization & Attention Schedules
+## 🧩 Supported Architectures, Quantization & Attention Schedules
 
 TileGen synthesizes generation-specific Attention and GEMM kernels from hardware-agnostic specifications (`AttentionSpec`, `QuantSpec`) and automatically dispatches based on target capabilities (`TargetSpec`):
 
