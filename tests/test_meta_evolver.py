@@ -2000,6 +2000,80 @@ class TestSelfOnlyMode:
         assert record["champion_speedup"] is None
 
 
+class TestGradientAscent:
+    def test_step_direction_and_clamps(self):
+        import tilegen.evolve.meta_evolver as me
+
+        src = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        up, notes = me._gradient_step_policy(
+            src, {"default_generations": 0.3,
+                  "variant_mutation_prob": -0.2})
+        vals = me._policy_values(up)
+        assert vals["default_generations"] == 6  # 5 + 1
+        assert "gradient_step" in notes[0]
+        down, notes = me._gradient_step_policy(
+            src, {"variant_mutation_prob": -0.2})
+        vals = me._policy_values(down)
+        assert vals["variant_mutation_prob"] == round(0.15 * 0.8, 3)
+
+    def test_scale_and_min_slope_knobs(self):
+        import tilegen.evolve.meta_evolver as me
+
+        src = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        up, _ = me._gradient_step_policy(
+            src, {"default_generations": 0.3,
+                  "default_candidates_per_generation": -0.1},
+            scale=2.0)
+        vals = me._policy_values(up)
+        assert vals["default_generations"] == 7  # 5 + round(2)
+        weak, _ = me._gradient_step_policy(
+            src, {"default_generations": 0.3,
+                  "default_candidates_per_generation": -0.1},
+            min_slope=0.2)
+        vals = me._policy_values(weak)
+        # Only the 0.3-slope dim passes the 0.2 threshold.
+        assert vals["default_generations"] == 6
+        assert vals["default_candidates_per_generation"] == 8
+
+    def test_bool_dims_skipped(self):
+        import tilegen.evolve.meta_evolver as me
+
+        src = _ORIGINAL_ZERO.read_text(encoding="utf-8")
+        out, notes = me._gradient_step_policy(src, {"warm_start": 0.5})
+        assert out == src and not notes
+
+    def test_gradient_candidate_appears_in_campaign(self, tmp_path,
+                                                    monkeypatch):
+        import json as _json
+
+        import tilegen.evolve.meta_evolver as me
+
+        kb = FileKnowledgeStore(tmp_path / "kb")
+        zero = tmp_path / "zero.py"
+        zero.write_text(_ORIGINAL_ZERO.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        monkeypatch.setattr(me, "ZERO_PATH", zero)
+        monkeypatch.setattr(
+            me, "_score_source",
+            lambda src, task, kb_root, seeds, inner_budget: {
+                "seed_scores": [1.0] * len(seeds),
+                "median_speedup": 1.0 + 0.05
+                * me._policy_values(src)["plateau_window"]})
+        engine = MetaEvolverEngine(seed=0)
+        engine.run_campaign(
+            _initial_kernel(), get_target("sm_90a"), _FlatEvaluator(), kb,
+            budget={"meta_generations": 2, "meta_candidates": 2,
+                    "meta_seeds": 1,
+                    "inner_budget": {"generations": 1,
+                                     "candidates_per_generation": 2},
+                    "champion_speedup": 1.5, "meta_confirm_runs": 0,
+                    "fd_both_directions": True})
+        records = list((tmp_path / "kb" / "meta").glob("campaign_*.json"))
+        record = _json.loads(records[0].read_text(encoding="utf-8"))
+        origins = {h.get("origin") for h in record["history"]}
+        assert "gradient" in origins
+
+
 class TestMetaEvolver:
     def test_get_engine_registration(self):
         assert isinstance(get_engine("zero"), ZeroEvolveEngine)

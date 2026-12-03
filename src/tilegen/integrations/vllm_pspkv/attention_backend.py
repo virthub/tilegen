@@ -135,6 +135,92 @@ def _dequant_block(cache, off: int, fmt: int, num_kv_heads: int,
         block_size, num_kv_heads, head_size).permute(1, 0, 2)
 
 
+def _flash_knobs() -> Optional[tuple[int, int, int]]:
+    """Resolve the zero-evolver's winning FA2 launcher config.
+
+    Precedence: the ``TILEGEN_FLASH_KNOBS='tile_m:tile_n:num_stages'``
+    env override, else ``TILEGEN_FLASH_KB=<kb-dir>`` — read the newest
+    campaign's winning knobs straight from the knowledge store (re-read
+    only when the ledger changes, so a re-evolved winner is picked up
+    on the next forward call without a restart).
+    """
+    raw = os.environ.get("TILEGEN_FLASH_KNOBS")
+    if raw:
+        try:
+            m, n, stages = (int(x) for x in raw.split(":"))
+            return m, n, stages
+        except ValueError:
+            return None
+    kb_dir = os.environ.get("TILEGEN_FLASH_KB")
+    if not kb_dir:
+        return None
+    return _kb_winner_knobs(kb_dir)
+
+
+_kb_knobs_cache: dict = {}
+
+
+def _kb_winner_knobs(kb_dir: str) -> Optional[tuple[int, int, int]]:
+    """The newest winning knobs from a campaign knowledge store."""
+    import glob
+    import json
+
+    meta = os.path.join(kb_dir, "meta")
+    records = sorted(glob.glob(os.path.join(meta, "campaign_*.json")))
+    if not records:
+        return None
+    latest = records[-1]
+    mtime = os.path.getmtime(latest)
+    if _kb_knobs_cache.get("path") == latest \
+            and _kb_knobs_cache.get("mtime") == mtime:
+        return _kb_knobs_cache.get("knobs")
+    with open(latest, encoding="utf-8") as f:
+        record = json.load(f)
+    knobs = record.get("best_knobs") or record.get("winner_knobs")
+    if not knobs:
+        ledger_path = os.path.join(meta, "ledger.json")
+        if os.path.exists(ledger_path):
+            with open(ledger_path, encoding="utf-8") as f:
+                ledger = json.load(f)
+            for entry in reversed(ledger):
+                cand = (entry.get("fitness") or {}).get("best_candidate")
+                if cand:
+                    topo = cand.get("vtm_ir", {}).get("topology", {})
+                    knobs = topo.get("knobs") or {}
+                    if knobs:
+                        break
+    resolved = None
+    if knobs:
+        resolved = (int(knobs.get("tile_m", 64)),
+                    int(knobs.get("tile_n", 64)),
+                    int(knobs.get("pipeline_stages", 2)))
+    _kb_knobs_cache["path"] = latest
+    _kb_knobs_cache["mtime"] = mtime
+    _kb_knobs_cache["knobs"] = resolved
+    return resolved
+
+
+def tilegen_flash_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+    is_causal: bool, scale: float,
+) -> torch.Tensor:
+    """Dense FA2 attention with the zero-evolver's knobs (fallback SDPA)."""
+    knobs = _flash_knobs()
+    if knobs is None:
+        import torch.nn.functional as F
+
+        return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal,
+                                              scale=scale)
+    from tilegen.ops.flash import flash_attention_forward
+
+    out, _, _ = flash_attention_forward(
+        q, k, v, is_causal=is_causal, sm_scale=scale,
+        block_m=knobs[0], block_n=knobs[1], num_warps=4,
+        num_stages=knobs[2],
+    )
+    return out
+
+
 def _dequant_prefix_torch(k_cache, v_cache, block_tables, precision_table,
                           scale_table, block_offsets, seq_idx, context_len,
                           num_kv_heads, head_size, block_size):

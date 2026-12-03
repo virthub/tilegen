@@ -26,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --clean-all)     SUB="clean"; CLEAN_ALL=1; shift ;;
     --backend-ir)    ARGS+=("--backend-ir" "${2:?}"); shift 2 ;;
     --conf)          ARGS+=("--conf" "${2:?}"); shift 2 ;;
+    --kb)            ARGS+=("--kb" "${2:?}"); shift 2 ;;
     --strategy)      ARGS+=("--strategy" "${2:?}"); shift 2 ;;
     --variant)       ARGS+=("--variant" "${2:?}"); shift 2 ;;
     --dump-ir)       ARGS+=("--dump-ir" "${2:?}"); shift 2 ;;

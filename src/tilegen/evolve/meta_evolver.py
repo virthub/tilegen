@@ -197,7 +197,9 @@ def mutate_source(
     else:
         targets = list(_POLICY_KINDS)
     mutated = False
-    while not mutated:
+    for _attempt in range(10):
+        if mutated:
+            break
         for key in list(policy):
             if key not in targets or rng.random() > _MUTATION_RATE:
                 continue
@@ -220,6 +222,43 @@ def mutate_source(
             notes.append(f"{key}: {old} -> {policy[key]}")
             mutated = True
     return _set_policy(source, policy), notes
+
+
+def _gradient_step_policy(source: str,
+                          slopes: dict[str, float],
+                          scale: float = 1.0,
+                          min_slope: float = 0.0) -> tuple[str, list[str]]:
+    """One directed policy step along the strongest FD slope.
+
+    ``scale`` multiplies the step magnitude: int dims step
+    ``round(scale)`` (>= 1), float dims scale by 1.2**scale (up) or
+    0.8**scale (down) within [0.05, 1.0].  ``min_slope`` skips dims
+    whose |slope| falls below the threshold, so noisy probes cannot
+    drive steps.  Bool dims are skipped (no reliable signed direction
+    from a flip probe).  Returns (new_source, notes).
+    """
+    policy = _policy_values(source)
+    step = max(1, round(scale))
+    candidates = [(abs(v), k) for k, v in slopes.items()
+                  if k in _POLICY_KINDS and k in policy
+                  and _POLICY_KINDS[k] != "bool"
+                  and abs(v) >= min_slope]
+    if not candidates:
+        return source, []
+    _, key = max(candidates)
+    slope = slopes[key]
+    old_v = policy[key]
+    kind = _POLICY_KINDS[key]
+    if kind == "int":
+        new_v = max(1, int(old_v) + (step if slope > 0 else -step))
+    else:
+        factor = 1.2 ** scale if slope > 0 else 0.8 ** scale
+        new_v = min(1.0, max(0.05, round(float(old_v) * factor, 3)))
+    if new_v == old_v:
+        return source, []
+    policy[key] = new_v
+    return _set_policy(source, policy), \
+        [f"gradient_step: {key}: {old_v} -> {new_v}"]
 
 
 def _load_source(source: str):
@@ -547,12 +586,16 @@ def _confirm_promotion(
 
 
 def _fd_variants(
-    source: str, rng: random.Random
+    source: str, rng: random.Random, both: bool = False
 ) -> list[tuple[str, list[str]]]:
-    """One directional probe per POLICY dim (finite-difference exploration).
+    """Finite-difference probes of the POLICY dims.
 
-    Each probe perturbs a single dim in its feasible direction (away from
-    the cap), so the meta loop can attribute fitness deltas to dimensions.
+    With ``both=False`` (default), one directional probe per dim (away
+    from the cap) — the historical exploration.  With ``both=True``
+    (`budget.fd_both_directions`), non-bool dims get a +1 and a -1 probe
+    so the loop can compute the SIGNED fitness slope per dimension (the
+    gradient-ascent mutator's direction signal); bool dims get a single
+    flip probe.
     """
     values = _policy_values(source)
     out: list[tuple[str, list[str]]] = []
@@ -562,14 +605,24 @@ def _fd_variants(
         if cur is None:
             continue
         if kind == "bool":
-            direction = 0
-        elif kind == "int":
-            direction = -1 if int(cur) > 1 else +1
+            directions = (0,)
+        elif not both:
+            directions = (-1,) if int(cur) > 1 else (1,)
+        elif kind == "int" and int(cur) <= 1:
+            directions = (1,)
         else:
-            direction = -1 if float(cur) >= 1.0 else +1
-        new, notes = mutate_source(source, rng, bias={dim: direction})
-        if new != source and notes:
-            out.append((new, notes))
+            directions = (-1, 1)
+        if kind == "float" and both:
+            # Only the directions that can actually move the value: a
+            # forced +1 on a 1.0-valued float can never mutate.
+            up = float(cur) < 1.0
+            down = float(cur) > 0.05
+            directions = tuple(
+                d for d, ok in ((1, up), (-1, down)) if ok)
+        for direction in directions:
+            new, notes = mutate_source(source, rng, bias={dim: direction})
+            if new != source and notes and (new, notes) not in out:
+                out.append((new, notes))
     return out
 
 
@@ -1319,6 +1372,10 @@ class MetaEvolverEngine(SynthesisEngine):
                 visited = set()
         visited.add(_policy_vector(incumbent))
         dim_sensitivity: dict[str, float] = {}
+        dim_slope: dict[str, float] = {}
+        fd_both_directions = bool(budget.get("fd_both_directions", False))
+        gradient_scale = float(budget.get("gradient_scale", 1.0))
+        gradient_min_slope = float(budget.get("gradient_min_slope", 0.0))
         incubating: list[dict] = []
         lineage_map: dict[str, Optional[str]] = {}
         last_promoted_sha: Optional[str] = None
@@ -1440,7 +1497,9 @@ class MetaEvolverEngine(SynthesisEngine):
             if not variants:
                 if fd_first_gen and gen == 0:
                     variants = [(src, notes, "fd")
-                                for src, notes in _fd_variants(incumbent, rng)]
+                                for src, notes in _fd_variants(
+                                    incumbent, rng,
+                                    both=fd_both_directions)]
                 else:
                     variants = [
                         (src, notes, "rule")
@@ -1452,6 +1511,12 @@ class MetaEvolverEngine(SynthesisEngine):
                     ]
             # Portfolio: draw one parent per non-exploit niche so the search
             # keeps alternative futures alive (long-term vision).
+            if dim_slope and gen >= 1:
+                gsrc, gnotes = _gradient_step_policy(
+                    incumbent, dim_slope, gradient_scale,
+                    gradient_min_slope)
+                if gsrc and gsrc != incumbent:
+                    variants.append((gsrc, gnotes, "gradient"))
             if active_tabu:
                 variants = [(src, notes, origin) for src, notes, origin
                             in variants if _tabu_sha(_policy_vector(src))
@@ -1494,19 +1559,33 @@ class MetaEvolverEngine(SynthesisEngine):
             # Stage B: keep the top half and confirm at all seeds.
             if gen == 0 and dim_sensitivity == {}:
                 # FD probes move one POLICY dim at a time; the score spread
-                # between the +/- probes is the dim's fitness sensitivity.
-                per_dim: dict[str, list[float]] = {}
+                # between the +/- probes is the dim's fitness sensitivity,
+                # and the signed difference is its ascent slope.
+                per_dim: dict[str, dict[int, float]] = {}
                 for src, notes, fit, origin in screened:
                     del src, origin
                     for note in notes:
-                        if ": " in note:
-                            key = note.split(":")[0]
-                            if key in _NOVELTY_SCALE:
-                                per_dim.setdefault(key, []).append(
-                                    fit["median_speedup"])
-                for key, values in per_dim.items():
-                    if len(values) >= 2:
-                        dim_sensitivity[key] = abs(values[-1] - values[0])
+                        if ": " not in note or "->" not in note:
+                            continue
+                        key = note.split(":")[0]
+                        if key not in _NOVELTY_SCALE:
+                            continue
+                        if _POLICY_KINDS.get(key) == "bool":
+                            continue
+                        try:
+                            old_v = float(
+                                note.split("->")[0].split(":")[1].strip())
+                            new_v = float(note.split("->")[1].strip())
+                        except (IndexError, ValueError):
+                            continue
+                        delta = 1 if new_v > old_v else -1
+                        per_dim.setdefault(key, {})[delta] = \
+                            fit["median_speedup"]
+                for key, probes in per_dim.items():
+                    if 1 in probes and -1 in probes:
+                        dim_sensitivity[key] = abs(
+                            probes[1] - probes[-1])
+                        dim_slope[key] = probes[1] - probes[-1]
             screened.sort(key=lambda t: (-t[2]["median_speedup"], len(t[0])))
             keep = max(1, (len(screened) + 1) // 2)
             kept: list[tuple[str, list[str], dict, str]] = list(
@@ -1664,7 +1743,9 @@ class MetaEvolverEngine(SynthesisEngine):
                             > (1.0 + lineage_threshold) * best_median_so_far):
                         ancestor = last_promoted_sha
                         depth = 0
-                        while ancestor:
+                        walked: set[str] = set()
+                        while ancestor and ancestor not in walked:
+                            walked.add(ancestor)
                             _record_lineage_credit(
                                 kb_root, ancestor, new_sha,
                                 (fit["median_speedup"] - best_median_so_far)

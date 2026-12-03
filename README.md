@@ -135,10 +135,12 @@ self-evolution engine — `GeneratedKernelEvaluator` lowers and times candidates
 the evolver consumes the VTM IR end-to-end.
 
 **Evolving the evolver.** `./run.sh --evolve --strategy zero --conf
-conf/evolve/zero_meta.yaml` runs the meta-campaign: `MetaEvolverEngine`
-evolves the search policy of `ZeroEngine` itself (POLICY-only mutation,
-static/smoke gates, LCB confirmation, champion baseline).  The conf's
-`budget` section carries the long-vision knobs:
+conf/evolve/zero_meta.yaml --kb conf/kb` runs the meta-campaign:
+`MetaEvolverEngine` evolves the search policy of `ZeroEngine` itself
+(POLICY-only mutation, static/smoke gates, LCB confirmation, champion
+baseline, and a self-baseline gate that never persists a policy worse
+than the incumbent's own search result).  The conf's `budget` section
+carries the long-vision knobs:
 
 - `incubation` / `incubation_margin` — near-miss variants are re-scored on a
   doubled inner horizon instead of being discarded.
@@ -165,6 +167,44 @@ static/smoke gates, LCB confirmation, champion baseline).  The conf's
   exhausted regions soft-tabu'd for N campaigns.
 - `apply_knob_proposals` — fold the newest review-parked budget proposal
   into the next campaign (the meta-evolver tunes its own hyperparameters).
+- `fd_both_directions` / `gradient_scale` / `gradient_min_slope` — a
+  finite-difference gradient-ascent mutator: signed per-dim slopes step
+  the policy toward higher fitness instead of mutating blindly.
+
+**Generating flash attention kernels with the zero-evolver.**  The
+generated kernels beat native SDPA where the shape has headroom — use
+the pre-tuned task conf and seed the search near the known optimum:
+
+```bash
+./run.sh --evolve --strategy zero --conf conf/evolve/task_4096_causal.yaml --kb /tmp/kb
+```
+
+The conf's `knobs` seed starts the search at 64x32/4 stages (the 1.54x
+Blackwell plateau); on Ada use `task_2048_causal.yaml`.  The final
+`src/tilegen/evolve/zero.py` policy persists across campaigns, and the
+winning kernel config is printed as `knobs={...}`.
+
+To serve the evolved flash kernel in the vLLM-PSP-KV fork, export the
+winning knobs from the knowledge store and pass them to the
+`TILEGEN_PSPKV` backend:
+
+```bash
+PYTHONPATH=$PWD/src python -m tilegen.integrations.vllm_pspkv.export_knobs --kb /tmp/kb
+# export TILEGEN_FLASH_KNOBS="64:32:4"
+TILEGEN_FLASH_KNOBS="64:32:4" VLLM_ATTENTION_BACKEND=TILEGEN_PSPKV   python -m vllm.entrypoints.openai.api_server --model <model>
+```
+
+For hot-reload, point the backend at the knowledge store instead
+(`export_knobs --kb /tmp/kb --kb-mode`): the newest winner is re-read
+on every forward call, so re-evolving into the same KB updates the
+served kernel without a server restart:
+
+```bash
+TILEGEN_FLASH_KB=/tmp/kb VLLM_ATTENTION_BACKEND=TILEGEN_PSPKV   python -m vllm.entrypoints.openai.api_server --model <model>
+```
+
+Unset, the backend keeps its default behavior (native SDPA over the
+dequantized prefix).
 - `llm_reflect: true` (opt-in; `false` by default) — after-action LLM
   reflection writes strategy lessons and parks gated policy / budget-knob
   / portfolio proposals for review; `notebook_entries` bounds the
